@@ -50,7 +50,7 @@ from updater import (UpdateError, check_for_updates, download_release,
                      verify_package)
 from ui_theme import COLORS as UI  # палитра боевых диалогов
 
-APP_VERSION = "3.41"
+APP_VERSION = "3.42"
 
 ID2CODE = {'chai': 'tch', 'dona': 'dna', 'usadba': 'usd'}
 CODE2ID = {'tch': 'chai', 'dna': 'dona', 'usadba': 'usadba'}
@@ -1071,16 +1071,18 @@ class RealApp(TurNalogApp):
                 discount_retained = format_rub(
                     discount_audit.get('discount_exception_retained', 0.0))
                 lines.append(
-                    f'Скидки TravelLine: {discount_stays} проживаний, '
-                    f'сумма {discount_sum} ₽. По правилу восстановления базы '
-                    f'добавлено к стоимости для налога: {discount_added} ₽; '
-                    f'по кампаниям-исключениям оставлено со скидкой: '
-                    f'{discount_retained} ₽.')
-                lines.append(
-                    'Предполагаемых ночей со скидкой по уникальному '
-                    f"совпадению dailyRates: {discount_audit.get('nights_with_discount_identified', 0)}; "
-                    'без однозначной даты: '
-                    f"{discount_audit.get('discounts_without_night_attribution', 0)}.")
+                    f'Скидки TravelLine: {discount_stays} проживаний; '
+                    f'сумма с известной привязкой к периоду {discount_sum} ₽. '
+                    f'По правилу восстановления базы добавлено к стоимости '
+                    f'для налога: {discount_added} ₽; по кампаниям-исключениям '
+                    f'оставлено со скидкой: {discount_retained} ₽.')
+                unattributed = discount_audit.get(
+                    'discounts_without_night_attribution', 0)
+                if unattributed:
+                    lines.append(
+                        '⚠ В частичных периодах скидка не распределена по ночам: '
+                        f'{unattributed} проживаний; агрегированная сумма не '
+                        'добавлена обратно к налоговой базе.')
             daily_rates_checked = discount_audit.get('daily_rates_checked', 0)
             daily_rates_mismatched = discount_audit.get(
                 'daily_rates_mismatched', 0)

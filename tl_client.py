@@ -88,9 +88,9 @@ TL_DATA_COLUMNS = [
     COL_TL_PERIOD_PRICE, COL_TL_PERIOD_STATUS,
 ]
 
-# Diagnostic values are computed for reconciliation/allocation, but omitted
-# from both compact workbooks and the tax report; their raw source remains in
-# the selected-period API snapshot and relevant counts appear in diagnostics.
+# Diagnostic values are omitted from compact workbooks and the tax report.
+# Discount-night dates remain explicitly unattributed instead of being inferred
+# from aggregate totals; their raw API source stays in the period snapshot.
 TL_DIAGNOSTIC_FIELDS = [
     COL_TOTAL, COL_TL_DISCOUNT, COL_TL_DISCOUNT_PERCENT,
     COL_TL_DISCOUNT_DATES, COL_TL_DAILY_SUM, COL_TL_DAILY_CHECK,
@@ -675,10 +675,10 @@ def _discount_details(stay, campaigns_with_discount=None):
     По принятому бизнес-правилу сумма скидки добавляется обратно в налоговую
     базу. Это расчётная корректировка, а не отдельная комиссия из API. Названия
     из ручного списка — исключения: для них цена остаётся
-    со скидкой. Даты для roomStay определяются только при однозначном совпадении
-    одной скидки с группой ставок ``dailyRates``; из общего итога брони и
-    пропорционально даты не распределяются. Эти даты нужны для частичного
-    периода; если совпадения нет, скидка не раскладывается по ночам.
+    со скидкой. Агрегированный список скидок не содержит затронутых ночей,
+    поэтому даты скидки не выводятся и не угадываются по ``dailyRates``.
+    Для частичного периода скидка остаётся нераспределённой; полное проживание
+    по-прежнему обрабатывается целиком по действующему правилу.
     """
     total = stay.get('total') or {}
     discounts = total.get('discounts') or []
@@ -734,42 +734,7 @@ def _discount_details(stay, campaigns_with_discount=None):
     else:
         rule = 'Скидка добавлена к налоговой базе'
 
-    dates = []
-    daily_rates = stay.get('dailyRates') or []
-    if len(discounts) == 1:
-        item = discounts[0]
-        percent = _number(item.get('percent'))
-        discount_amount = _number(item.get('amount'))
-        kind = str(item.get('discountType') or '').casefold()
-        if (kind == 'percentage' and percent is not None
-                and 0 < percent < 100 and discount_amount is not None
-                and discount_amount > 0 and isinstance(daily_rates, list)):
-            by_price = defaultdict(list)
-            complete = True
-            for rate in daily_rates:
-                if not isinstance(rate, dict):
-                    complete = False
-                    break
-                price = _number(rate.get('priceBeforeTax'))
-                date = str(rate.get('date') or '')[:10]
-                if price is None or len(date) != 10:
-                    complete = False
-                    break
-                by_price[round(price, 2)].append(date)
-            if complete and by_price:
-                candidates = []
-                for net_price, rate_dates in by_price.items():
-                    undiscounted = net_price / (1 - percent / 100)
-                    per_night = round(undiscounted - net_price, 2)
-                    explained = round(per_night * len(rate_dates), 2)
-                    tolerance = max(0.02, 0.01 * len(rate_dates))
-                    if abs(explained - discount_amount) <= tolerance:
-                        candidates.append(rate_dates)
-                if len(candidates) == 1:
-                    dates = sorted(set(candidates[0]))
-
-    date_text = ', '.join(dates) if dates else (
-        'Не распределена по датам' if amount > 0 else '')
+    date_text = 'Не распределена по датам' if amount > 0 else ''
     return {
         'amount': amount,
         'percent': '; '.join(percent_labels),
@@ -946,7 +911,12 @@ def _services_in_period(services, start, end):
 
 
 def _discount_for_period(discount, stay_period):
-    """Allocate only discounts whose affected nights are identified."""
+    """Restore a discount only when the entire stay is inside the period.
+
+    ``total.discounts`` is an aggregate and does not identify affected nights.
+    For partial stays it is therefore left unallocated rather than inferred
+    from nightly prices or split proportionally.
+    """
     if stay_period['full']:
         return {
             'amount': discount['amount'], 'added': discount['added'],
@@ -956,40 +926,11 @@ def _discount_for_period(discount, stay_period):
     if discount['amount'] <= 0:
         return {'amount': 0.0, 'added': 0.0, 'retained': 0.0,
                 'unallocated': False, 'rule': discount['rule']}
-    dates = []
-    if discount.get('dates') and discount['dates'] != 'Не распределена по датам':
-        dates = [parsed for parsed in
-                 (_parse_day(value) for value in discount['dates'].split(', '))
-                 if parsed is not None]
-    if not dates:
-        return {
-            'amount': None, 'added': 0.0, 'retained': 0.0,
-            'unallocated': True,
-            'rule': ('Частичный период: дата агрегированной скидки не '
-                     'определена; скидка не добавлена к базе'),
-        }
-    selected = [day for day in dates
-                if stay_period['start'] <= day < stay_period['end']]
-    if not selected:
-        return {'amount': 0.0, 'added': 0.0, 'retained': 0.0,
-                'unallocated': False,
-                'rule': 'Ночи со скидкой находятся вне выбранного периода'}
-    share = len(selected) / len(set(dates))
-    if len(selected) == len(set(dates)):
-        amount = discount['amount']
-        added = discount['added']
-        retained = discount['retained']
-    else:
-        amount = round(discount['amount'] * share, 2)
-        added = round(discount['added'] * share, 2)
-        retained = round(discount['retained'] * share, 2)
     return {
-        'amount': amount, 'added': added, 'retained': retained,
-        'unallocated': False,
-        'rule': ('Ночи скидки определены по dailyRates; в базу добавлена '
-                 'только часть выбранного периода'
-                 if added else
-                 'Кампания-исключение: скидка сохранена по подтверждённым ночам'),
+        'amount': None, 'added': 0.0, 'retained': 0.0,
+        'unallocated': True,
+        'rule': ('Частичный период: затронутые ночи скидки не указаны в API; '
+                 'агрегированная скидка не распределена'),
     }
 
 
@@ -1301,7 +1242,6 @@ def bookings_to_rows(details, qs, qe, accommodation_inventory=None,
             'discount_exception_retained': 0.0,
             'discount_exception_stays': 0,
             'discounts_missing_campaign_name': 0,
-            'nights_with_discount_identified': 0,
             'discounts_without_night_attribution': 0,
             'daily_rates_checked': 0, 'daily_rates_matched': 0,
             'daily_rates_mismatched': 0, 'daily_rates_missing': 0,
@@ -1498,9 +1438,6 @@ def bookings_to_rows(details, qs, qe, accommodation_inventory=None,
                 else:
                     discount_stats['discount_amount'] += (
                         period_discount['amount'])
-                    if discount.get('dates') == 'Не распределена по датам':
-                        discount_stats[
-                            'discounts_without_night_attribution'] += 1
                 discount_stats['discount_base_added'] += period_discount['added']
                 discount_stats['discount_exception_retained'] += (
                     period_discount['retained'])
@@ -1508,17 +1445,6 @@ def bookings_to_rows(details, qs, qe, accommodation_inventory=None,
                     discount_stats['discount_exception_stays'] += 1
                 if discount['missing_campaign_name']:
                     discount_stats['discounts_missing_campaign_name'] += 1
-                if discount.get('dates') and discount.get('dates') != (
-                        'Не распределена по датам'):
-                    known_dates = [day for day in
-                                   (_parse_day(value) for value in
-                                    discount['dates'].split(', '))
-                                   if day is not None]
-                    selected_dates = [day for day in known_dates
-                                      if stay_period['start'] <= day
-                                      < stay_period['end']]
-                    discount_stats['nights_with_discount_identified'] += len(
-                        selected_dates)
 
             if period_discount['unallocated']:
                 period_status += '; скидка без даты не восстановлена'
@@ -1731,7 +1657,7 @@ def write_api_inspection_workbook(rows, report, path, details=None,
          period_allocation.get('undated_services', 0)),
         ('Проживаний со скидкой TravelLine',
          discount_stats.get('stays_with_discount', 0)),
-        ('Общая скидка TravelLine, ₽',
+        ('Сумма скидок с известной привязкой к периоду, ₽',
          discount_stats.get('discount_amount', 0.0)),
         ('Добавлено к стоимости для налоговой базы, ₽',
          discount_stats.get('discount_base_added', 0.0)),
@@ -1741,8 +1667,6 @@ def write_api_inspection_workbook(rows, report, path, details=None,
          discount_stats.get('discount_exception_stays', 0)),
         ('Скидок без названия кампании',
          discount_stats.get('discounts_missing_campaign_name', 0)),
-        ('Предполагаемых ночей со скидкой (вывод по dailyRates)',
-         discount_stats.get('nights_with_discount_identified', 0)),
         ('Скидок без однозначной даты',
          discount_stats.get('discounts_without_night_attribution', 0)),
         ('Сверок dailyRates совпало',

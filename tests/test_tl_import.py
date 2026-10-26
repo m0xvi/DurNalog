@@ -67,7 +67,7 @@ def test_plain_booking_no_services():
     assert r['№ брони'] == '20260701-8186-1'
 
 
-def test_discount_night_is_inferred_only_from_unique_daily_rate_match(tmp_path):
+def test_full_stay_discount_keeps_rule_without_inferred_night_dates(tmp_path):
     stay = _stay(arr='2026-08-22T14:00', dep='2026-08-27T12:00',
                  room=88448.20)
     stay['dailyRates'] = [
@@ -93,7 +93,7 @@ def test_discount_night_is_inferred_only_from_unique_daily_rate_match(tmp_path):
     assert row['Итог брони'] == 88448.20  # сумма API остаётся без изменений
     assert row[COL_TL_DISCOUNT] == 551.80
     assert row[COL_TL_DISCOUNT_PERCENT] == '3.1%'
-    assert row[COL_TL_DISCOUNT_DATES] == '2026-08-22'
+    assert row[COL_TL_DISCOUNT_DATES] == 'Не распределена по датам'
     assert row[COL_TL_DAILY_SUM] == 88448.20
     assert row[COL_TL_DAILY_CHECK] == 'Сошлось по ночным тарифам'
     assert row[COL_TL_DISCOUNT_CAMPAIGN] == 'Скидка первая ночь'
@@ -103,7 +103,6 @@ def test_discount_night_is_inferred_only_from_unique_daily_rate_match(tmp_path):
     assert row[COL_TL_TAX_BASE] == 89000.0
     audit = report['discount_audit']
     assert audit['stays_with_discount'] == 1
-    assert audit['nights_with_discount_identified'] == 1
     assert audit['discounts_without_night_attribution'] == 0
     assert audit['discount_base_added'] == 551.80
     assert audit['discount_exception_retained'] == 0.0
@@ -138,8 +137,10 @@ def test_discount_night_is_inferred_only_from_unique_daily_rate_match(tmp_path):
         'Свежий ответ TravelLine API')
     assert summary_values['Брони в полном ответе выбранного периода'] == 1
     discount_row = next(row for row in range(1, summary.max_row + 1)
-                        if summary.cell(row, 1).value == 'Общая скидка TravelLine, ₽')
-    assert summary_values['Общая скидка TravelLine, ₽'] == 551.80
+                        if summary.cell(row, 1).value == (
+                            'Сумма скидок с известной привязкой к периоду, ₽'))
+    assert summary_values[
+        'Сумма скидок с известной привязкой к периоду, ₽'] == 551.80
     assert summary.cell(discount_row, 2).number_format == '#,##0.00'
     assert summary_values['Добавлено к стоимости для налоговой базы, ₽'] == 551.80
     stays = workbook['Проживания API']
@@ -220,7 +221,7 @@ def test_campaign_exception_keeps_discount_in_tax_base():
     assert report['discount_audit']['discount_exception_stays'] == 1
 
 
-def test_ambiguous_discount_is_reported_without_guessing_a_date():
+def test_discount_dates_are_not_inferred_from_aggregate_totals():
     stay = _stay(arr='2026-07-10T14:00', dep='2026-07-13T12:00', room=180.0)
     stay['dailyRates'] = [
         {'date': '2026-07-10', 'priceBeforeTax': 90.0},
@@ -239,8 +240,7 @@ def test_ambiguous_discount_is_reported_without_guessing_a_date():
     row = rows[0]
     assert row[COL_TL_DISCOUNT] == 10.0
     assert row[COL_TL_DISCOUNT_DATES] == 'Не распределена по датам'
-    assert report['discount_audit']['nights_with_discount_identified'] == 0
-    assert report['discount_audit']['discounts_without_night_attribution'] == 1
+    assert report['discount_audit']['discounts_without_night_attribution'] == 0
 
 
 def test_daily_rate_reconciliation_accounts_for_included_services():
@@ -466,7 +466,7 @@ def test_cross_period_stay_without_complete_daily_rates_is_skipped_with_warning(
     assert 'dailyRates' in report['period_warnings'][0]['reason']
 
 
-def test_partial_period_discount_is_restored_only_on_identified_night():
+def test_partial_period_does_not_infer_discount_nights_from_aggregate():
     stay = _stay(arr='2026-05-15T14:00', dep='2026-05-18T12:00', room=290.0)
     stay['dailyRates'] = [
         {'date': '2026-05-15', 'priceAfterTax': 90.0,
@@ -487,10 +487,13 @@ def test_partial_period_discount_is_restored_only_on_identified_night():
 
     assert len(rows) == 1
     assert rows[0][COL_TL_PERIOD_PRICE] == 90.0
-    assert rows[0][COL_TL_DISCOUNT_DATES] == '2026-05-15'
-    assert rows[0][COL_TL_DISCOUNT_ADDED] == 10.0
-    assert rows[0][COL_TL_TAX_BASE] == 100.0
-    assert not report['period_warnings']
+    assert rows[0][COL_TL_DISCOUNT_DATES] == 'Не распределена по датам'
+    assert rows[0][COL_TL_DISCOUNT_ADDED] == 0.0
+    assert rows[0][COL_TL_TAX_BASE] == 90.0
+    assert 'скидка без даты не восстановлена' in rows[0][COL_TL_PERIOD_STATUS]
+    assert report['discount_audit']['discounts_without_night_attribution'] == 1
+    assert any(warning['type'] == 'скидка'
+               for warning in report['period_warnings'])
 
 
 def test_partial_period_keeps_discounted_daily_rate_when_discount_date_unknown():
