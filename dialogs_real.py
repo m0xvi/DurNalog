@@ -441,72 +441,6 @@ class TlPeriodDialog(ctk.CTkToplevel):
         self.destroy()
 
 
-class TlCacheDialog(ctk.CTkToplevel):
-    """Выбор: использовать локальный кэш, обновить его, удалить или отменить."""
-
-    def __init__(self, master, quarter_label, cached_at, row_count,
-                 room_stats=None):
-        super().__init__(master)
-        self.title('TravelLine — сохранённая выгрузка')
-        has_zero_matches = bool(
-            room_stats and room_stats.get('assigned') == 0
-            and room_stats.get('unassigned', 0) > 0)
-        self.geometry('540x310' if has_zero_matches else '540x260')
-        self.resizable(False, False)
-        self.transient(master)
-        self.result = None
-        self.protocol('WM_DELETE_WINDOW', self.cancel)
-        ctk.CTkLabel(self, text='Для периода уже есть локальный кэш',
-                     font=ctk.CTkFont(size=15, weight='bold')).pack(pady=(16, 5))
-        ctk.CTkLabel(
-            self,
-            text=(f'{quarter_label}: {row_count} строк, сохранён {cached_at}.\n'
-                  'Повторное использование не обращается к TravelLine.\n'
-                  'Обновление заново скачает данные и заменит кэш.\n'
-                  'В кэше только подготовленные строки (ФИО, бронь, даты, суммы, '
-                  'номер и корпус), он хранится в turnalog_history.db.'),
-            text_color='gray', justify='center', wraplength=490).pack(padx=20, pady=5)
-        if room_stats:
-            ctk.CTkLabel(
-                self,
-                text=(f'Номерной фонд: {room_stats.get("inventory_rooms", "—")}; '
-                      f'сопоставлено: {room_stats.get("assigned", "—")}; '
-                      f'без номера: {room_stats.get("unassigned", "—")}.'),
-                text_color='#566579', justify='center', wraplength=490
-            ).pack(padx=20, pady=(2, 0))
-        if has_zero_matches:
-            ctk.CTkLabel(
-                self,
-                text='⚠ В этом кэше нет ни одного сопоставленного номера. '
-                     'Выберите «Обновить из TravelLine», чтобы проверить заново.',
-                text_color='#B42318', justify='center', wraplength=490
-            ).pack(padx=20, pady=(4, 0))
-        grid = ctk.CTkFrame(self, fg_color='transparent')
-        grid.pack(pady=(8, 14))
-        ctk.CTkButton(grid, text='Использовать кэш', width=190,
-                      fg_color='green', command=lambda: self.finish('use')) \
-            .grid(row=0, column=0, padx=5, pady=4)
-        ctk.CTkButton(grid, text='Обновить из TravelLine', width=190,
-                      command=lambda: self.finish('refresh')) \
-            .grid(row=0, column=1, padx=5, pady=4)
-        ctk.CTkButton(grid, text='Удалить кэш', width=190,
-                      fg_color='#9b3333', command=lambda: self.finish('delete')) \
-            .grid(row=1, column=0, padx=5, pady=4)
-        ctk.CTkButton(grid, text='Отмена', width=190, fg_color='gray',
-                      command=self.cancel).grid(row=1, column=1, padx=5, pady=4)
-        self.grab_set()
-        self.lift()
-        self.focus_force()
-
-    def finish(self, result):
-        self.result = result
-        self.destroy()
-
-    def cancel(self):
-        self.result = 'cancel'
-        self.destroy()
-
-
 class TlArchiveDialog(ctk.CTkToplevel):
     """Использование или обновление локального снимка выбранного периода."""
 
@@ -561,7 +495,7 @@ class TlArchiveDialog(ctk.CTkToplevel):
             f'Всего броней в локальной базе: '
             f'{int(self.stats.get("booking_count", 0)):,}\n'
             f'Сжатые данные: {size_text(self.stats.get("archive_bytes", 0))}\n'
-            f'Инвентарь комнат: {size_text(self.stats.get("inventory_bytes", 0))}\n'
+            f'API-инвентарь (диагностика): {size_text(self.stats.get("inventory_bytes", 0))}\n'
             f'Файл базы данных целиком: {size_text(self.stats.get("database_bytes", 0))}\n'
             f'Последняя загрузка периода: '
             f'{self.stats.get("period_fetched_at") or last_sync}'
@@ -577,14 +511,6 @@ class TlArchiveDialog(ctk.CTkToplevel):
                 justify='left', wraplength=500
             ).pack(fill='x', padx=34, pady=(0, 4))
 
-        if self.stats.get('last_error'):
-            error = str(self.stats['last_error']).replace('\n', ' ')
-            if len(error) > 220:
-                error = error[:217] + '…'
-            ctk.CTkLabel(
-                self, text=f'Последняя ошибка: {error}',
-                text_color='#B42318', justify='left', wraplength=500
-            ).pack(fill='x', padx=34, pady=(0, 6))
 
         if complete:
             message = (

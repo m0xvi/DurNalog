@@ -123,8 +123,10 @@ def test_dona_end_to_end(tmp_path):
     assert summary["Переход кварталов (ФИОЛЕТОВЫЙ)"] == 2
     assert all(b["dup_note"] for b in bookings)
     ws = openpyxl.load_workbook(out)["Дона"]
-    assert ws["T2"].value == "Переход кварталов: тест"
-    assert ws["T2"].fill.start_color.rgb.endswith("CC99FF")
+    headers = [cell.value for cell in ws[1]]
+    note_col = headers.index("Примечание") + 1
+    assert ws.cell(2, note_col).value == "Переход кварталов: тест"
+    assert ws.cell(2, note_col).fill.start_color.rgb.endswith("CC99FF")
     assert ws["E2"].value == 15
     assert ws["G2"].value == "=ROUND(D2/(100-E2)*100,2)"
 
@@ -255,9 +257,13 @@ def test_dona_travelline_tax_base_override_keeps_discounted_exception(tmp_path):
     ws = openpyxl.load_workbook(out)["Дона"]
     assert ws["E2"].value == 18
     assert ws["G2"].value == "=ROUND(D2/(100-E2)*100,2)"
-    assert ws["I2"].value == "=ROUND(IF(ISNUMBER(U2),U2,G2),2)"
-    assert ws["U1"].value == tax_base_header
-    assert ws["U2"].value == 88448.20
+    headers = [cell.value for cell in ws[1]]
+    tax_base_col = headers.index(tax_base_header) + 1
+    from openpyxl.utils import get_column_letter
+    tax_base_letter = get_column_letter(tax_base_col)
+    assert ws["I2"].value == (
+        f"=ROUND(IF(ISNUMBER({tax_base_letter}2),{tax_base_letter}2,G2),2)")
+    assert ws.cell(2, tax_base_col).value == 88448.20
 
 
 def test_dona_does_not_add_extras_to_tax_base(tmp_path):
@@ -369,8 +375,10 @@ def test_dona_extra_columns_and_custom_mapping(tmp_path):
     summary, bookings = core.process_dona(src, out, map_data=mapping,
                                               extra_data=["Менеджер"])
     ws = openpyxl.load_workbook(out)["Дона"]
-    assert ws["U1"].value == "Менеджер"          # доп. колонка в шапке
-    assert ws["U2"].value == "Менеджер"          # значение перенесено
+    headers = [cell.value for cell in ws[1]]
+    manager_col = headers.index("Менеджер") + 1
+    assert ws.cell(1, manager_col).value == "Менеджер"  # доп. колонка
+    assert ws.cell(2, manager_col).value == "Менеджер"  # значение перенесено
     assert ws["D2"].value == 8500
     assert ws["E2"].value == 16  # островок распознан: 16% с 01.08.2026 (заезд 01.08)
     assert summary["Отсутствует Стоимость (ГОЛУБОЙ)"] == 0
@@ -740,52 +748,29 @@ def test_travelline_mappings_merge_into_saved_agent_list():
         0, 'Прямые бронирования (стойка) [Чайковский]')
 
 
-def test_travelline_cache_survives_connection_restart(tmp_path):
-    path = str(tmp_path / 'cache-persistent.db')
-    key = 'tlcache-v4|tch|8186|2026-07-01|2026-10-01|2026-07-01'
-    payload = '{"rows":[{"Гость":"Иван Петров"}],"report":{}}'
+def test_travelline_legacy_unbounded_caches_are_removed_on_upgrade(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / 'legacy-travelline.db')
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE travelline_archive (booking_number TEXT, payload_blob BLOB);
+        CREATE TABLE travelline_archive_state (hotel_code TEXT);
+        CREATE TABLE travelline_cache (cache_key TEXT, payload_json TEXT);
+        INSERT INTO travelline_archive VALUES ('OLD-1', X'00');
+        INSERT INTO travelline_archive_state VALUES ('tch');
+        INSERT INTO travelline_cache VALUES ('old-key', '{\"rows\": []}');
+    """)
+    con.commit()
+    con.close()
+
     with HistoryDB(path) as db:
-        db.put_travelline_cache(
-            key, 'tch', '8186', '2026-07-01', '2026-10-01',
-            '2026-07-01', 1, payload)
-    with HistoryDB(path) as db:
-        saved = db.get_travelline_cache(key)
-        assert saved['payload_json'] == payload
-        assert saved['row_count'] == 1
-
-
-def test_travelline_cache_crud_and_refresh(tmp_path):
-    path = str(tmp_path / 'cache.db')
-    key = 'tlcache-v4|tch|8186|2026-07-01|2026-10-01|2026-07-01'
-    with HistoryDB(path) as db:
-        assert db.get_travelline_cache(key) is None
-        db.put_travelline_cache(
-            key, 'tch', '8186', '2026-07-01', '2026-10-01',
-            '2026-07-01', 2, '{"rows":[1,2],"report":{}}')
-        first = db.get_travelline_cache(key)
-        assert first['hotel_code'] == 'tch'
-        assert first['property_id'] == '8186'
-        assert first['period_start'] == '2026-07-01'
-        assert first['period_end'] == '2026-10-01'
-        assert first['modified_since'] == '2026-07-01'
-        assert first['row_count'] == 2
-        assert first['payload_json'] == '{"rows":[1,2],"report":{}}'
-        assert first['fetched_at']
-
-        # Повторная загрузка обновляет одну запись, не создавая дубликат.
-        db.put_travelline_cache(
-            key, 'tch', '8186', '2026-07-01', '2026-10-01',
-            '2026-07-01', 1, '{"rows":[3],"report":{"updated":true}}')
-        refreshed = db.get_travelline_cache(key)
-        assert refreshed['row_count'] == 1
-        assert refreshed['payload_json'] == (
-            '{"rows":[3],"report":{"updated":true}}')
-        count = db.con.execute(
-            'SELECT COUNT(*) FROM travelline_cache').fetchone()[0]
-        assert count == 1
-
-        db.delete_travelline_cache(key)
-        assert db.get_travelline_cache(key) is None
+        tables = {row[0] for row in db.con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        assert not ({'travelline_archive', 'travelline_archive_state',
+                     'travelline_cache'} & tables)
+        assert 'travelline_archive_snapshots' in tables
+        assert 'travelline_period_staging' in tables
 
 
 def test_travelline_period_snapshot_is_persistent_covering_and_replaceable(tmp_path):
@@ -862,45 +847,44 @@ def test_travelline_period_staging_resumes_and_clears_on_snapshot_commit(tmp_pat
         assert stats['period_staged_count'] == 0
 
 
-def test_travelline_full_archive_persists_compressed_bookings_and_sync_state(tmp_path):
-    path = str(tmp_path / 'travelline-archive.db')
+def test_travelline_snapshot_keeps_full_payload_for_selected_period(tmp_path):
+    path = str(tmp_path / 'travelline-period-snapshot.db')
+    period_start, period_end = '2026-08-01', '2026-08-04'
     booking = {
-        'number': 'TL-2026-1', 'status': 'Active', 'guest': 'Иван Петров',
+        'number': 'TL-2026-1', 'status': 'Active',
+        'guest': {'firstName': 'Иван', 'lastName': 'Петров'},
+        'source': {'name': 'TravelLine ресепшн'},
+        'total': {'priceAfterTax': 12000, 'discounts': [{'amount': 500}]},
         'roomStays': [{
+            'pmsRoomStayId': 'stay-1', 'roomId': 'room-10',
             'stayDates': {'arrivalDateTime': '2026-08-01T14:00:00',
                           'departureDateTime': '2026-08-03T12:00:00'},
+            'dailyRates': [{'date': '2026-08-01', 'priceAfterTax': 6000},
+                           {'date': '2026-08-02', 'priceAfterTax': 6000}],
             'total': {'priceAfterTax': 12000},
         }],
+        'unmodeledApiField': {'preserve': True},
     }
-    inventory = {'accommodationInventory': {'buildings': [{'name': 'Корпус 1'}]}}
+    inventory = {'accommodationInventory': {
+        'buildings': [{'name': 'Корпус 1'}]}}
+
     with HistoryDB(path) as db:
-        db.begin_travelline_archive_sync('tch', '8186', full=True)
-        saved = db.upsert_travelline_archive_bookings('tch', '8186', [booking])
-        assert saved == {'saved': 1, 'skipped': 0}
+        saved = db.replace_travelline_archive_snapshot(
+            'tch', '8186', period_start, period_end, [booking])
+        assert saved['saved'] == 1 and saved['skipped'] == 0
+        assert saved['fetched_at']
         db.put_travelline_inventory('tch', '8186', inventory)
-        partial = db.get_travelline_archive_sync_state('tch', '8186')
-        assert partial['full_sync_complete'] == 0
-    with HistoryDB(path) as db:
-        db.finish_travelline_archive_sync('tch', '8186', full=True)
-    with HistoryDB(path) as db:
-        stats = db.get_travelline_archive_stats('tch', '8186')
-        assert stats['booking_count'] == 1
-        assert stats['archive_bytes'] > 0 and stats['database_bytes'] > 0
-        assert stats['full_sync_complete'] is True
-        archived = db.get_travelline_archive_bookings(
-            'tch', '8186', '2026-08-02', '2026-08-03')
-        assert archived == [booking]
-        assert db.get_travelline_archive_bookings(
-            'tch', '8186', '2026-08-03', '2026-08-04') == []
+        assert db.get_travelline_archive_snapshot_bookings(
+            'tch', '8186', period_start, period_end) == [booking]
         assert db.get_travelline_inventory('tch', '8186') == inventory
-        old_full_sync = stats['last_full_sync_at']
-        changed = dict(booking, status='Cancelled')
-        db.begin_travelline_archive_sync('tch', '8186', full=False)
-        db.upsert_travelline_archive_bookings('tch', '8186', [changed])
-        db.finish_travelline_archive_sync('tch', '8186', full=False)
-        updated = db.get_travelline_archive_stats('tch', '8186')
-        assert updated['booking_count'] == 1
-        assert updated['full_sync_complete'] is True
-        assert updated['last_full_sync_at'] == old_full_sync
-        assert db.get_travelline_archive_bookings(
-            'tch', '8186', '2026-08-01', '2026-08-04')[0]['status'] == 'Cancelled'
+        stats = db.get_travelline_archive_stats(
+            'tch', '8186', period_start, period_end)
+        assert stats['booking_count'] == 1
+        assert stats['period_booking_count'] == 1
+        assert stats['archive_period_count'] == 1
+        assert stats['archive_bytes'] > 0 and stats['database_bytes'] > 0
+
+        tables = {row[0] for row in db.con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        assert 'travelline_archive' not in tables
+        assert 'travelline_archive_state' not in tables

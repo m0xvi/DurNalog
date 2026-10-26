@@ -18,8 +18,7 @@ def test_usadba_needs_no_mapping():
     assert ('usd', 'rooms') not in SCHEMAS
 
 
-def test_tch_dna_still_mapped():
-    assert needs_mapping('tch', 'data')
-    assert needs_mapping('tch', 'rooms')
-    assert needs_mapping('dna', 'data')
-    assert not needs_mapping('dna', 'rooms')  # у Доны нет слота номеров
+def test_api_hotels_only_map_manual_room_assignment_files():
+    for hotel in ('tch', 'dna'):
+        assert needs_mapping(hotel, 'rooms')
+        assert not needs_mapping(hotel, 'data')

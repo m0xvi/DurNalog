@@ -1,17 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Импорт броней и номерного фонда из TravelLine API.
+"""Импорт выбранного периода бронирований из TravelLine API.
 
-Покрывает Чайковский (8186) и Дону (479): загружает изменённые брони,
-отбирает ночи выбранного периода внутри квартала, раскладывает проживание/
-допуслуги/каналы и пишет Excel той же формы,
-что ожидает обработка (канонический маппинг — диалог колонок не нужен).
-Read Reservation возвращает идентификаторы комнат в roomStays[].roomId/room;
-для Чайковского они сопоставляются с PMS-номерами и корпусами. Используется
-вложенный инвентарь и, если там нет комнат, постраничный PropertyRoom /rooms.
-Неоднозначные или неназначенные комнаты остаются пустыми; ID API не подменяется
-номером комнаты.
+Покрывает Чайковский (8186) и Дону (479): PMS PropertyReservation ищет
+брони только внутри обязательного выбранного периода, затем запрашиваются
+детали Read Reservation. Строки напрямую передаются в расчёт и компактный
+Excel для просмотра; файловое сопоставление бронирований отключено.
+Физические номера комнат и корпуса берутся из отдельного ручного файла.
+API roomId и номерной фонд могут отображаться только в диагностике и не
+подменяют физические значения.
 """
-import hashlib
 import json
 import re
 import time
@@ -31,9 +28,6 @@ NETWORK_RETRIES = 1
 NETWORK_RETRY_DELAY = 2
 TL_DETAILS_REQUESTS_PER_HOUR = 3800  # ниже лимита TravelLine с запасом
 TL_DETAILS_MIN_INTERVAL_SECONDS = 0.36
-# Increment if the prepared-row/report cache format changes incompatibly.
-TL_CACHE_VERSION = 7
-
 # Канонические колонки выгрузки (имена пересекаются с алиасами схем,
 # но маппинг задаётся явно — автоподбор не нужен).
 COL_GUEST = 'Гость'
@@ -68,18 +62,39 @@ ROOM_LABEL_TEXT_PREFIX = '__TL_ROOM_LABEL__:'
 
 TL_DATA_MAP = {'guest': COL_GUEST, 'price': COL_PRICE, 'checkin': COL_IN,
                'checkout': COL_OUT, 'source': COL_SOURCE,
-               'category': COL_CAT, 'bron': COL_BRON, 'nights': COL_NIGHTS,
-               'room': COL_ROOM, 'corpus': COL_CORPUS}
-TL_EXTRA = [COL_TARIFF, COL_SVC, COL_SVC_NAME, COL_SVC_EXTENSION, COL_TOTAL,
-            COL_TL_DISCOUNT, COL_TL_DISCOUNT_PERCENT,
-            COL_TL_DISCOUNT_DATES, COL_TL_DAILY_SUM, COL_TL_DAILY_CHECK,
-            COL_TL_DISCOUNT_CAMPAIGN, COL_TL_DISCOUNT_ADDED,
-            COL_TL_DISCOUNT_RETAINED, COL_TL_DISCOUNT_RULE,
-            COL_TL_TAX_BASE, COL_TL_PERIOD_PRICE, COL_TL_PERIOD_STATUS]
-TL_ROOMS_MAP = {'fio': 'ФИО', 'room': COL_ROOM, 'corpus': COL_CORPUS,
-                'building_name': COL_BUILDING_NAME, 'bron': COL_BRON,
-                'checkin': COL_IN, 'checkout': COL_OUT}
+               'category': COL_CAT, 'bron': COL_BRON, 'nights': COL_NIGHTS}
+# In the standard calculation workbook keep only columns that explain the
+# booking/tax result. The complete API payload remains in the selected-period
+# SQLite snapshot; the inspection workbook shows source details and diagnostics.
+TL_EXTRA = [
+    COL_TARIFF,
+    COL_TL_DISCOUNT_CAMPAIGN,
+    COL_TL_DISCOUNT_ADDED,
+    COL_TL_DISCOUNT_RETAINED,
+    COL_TL_DISCOUNT_RULE,
+    COL_TL_TAX_BASE,
+    COL_TL_PERIOD_PRICE,
+    COL_TL_PERIOD_STATUS,
+]
 
+# Compact, human-readable API extract used as the history "original". It is
+# not re-read to calculate the report; the app processes the normalized rows
+# directly and reads a file only for physical room/corpus assignments.
+TL_DATA_COLUMNS = [
+    COL_GUEST, COL_PRICE, COL_IN, COL_OUT, COL_SOURCE, COL_CAT, COL_BRON,
+    COL_NIGHTS, COL_TARIFF, COL_SVC, COL_SVC_NAME, COL_SVC_EXTENSION,
+    COL_TL_DISCOUNT_CAMPAIGN, COL_TL_DISCOUNT_ADDED,
+    COL_TL_DISCOUNT_RETAINED, COL_TL_DISCOUNT_RULE, COL_TL_TAX_BASE,
+    COL_TL_PERIOD_PRICE, COL_TL_PERIOD_STATUS,
+]
+
+# Diagnostic values are computed for reconciliation/allocation, but omitted
+# from both compact workbooks and the tax report; their raw source remains in
+# the selected-period API snapshot and relevant counts appear in diagnostics.
+TL_DIAGNOSTIC_FIELDS = [
+    COL_TOTAL, COL_TL_DISCOUNT, COL_TL_DISCOUNT_PERCENT,
+    COL_TL_DISCOUNT_DATES, COL_TL_DAILY_SUM, COL_TL_DAILY_CHECK,
+]
 
 class TLApiError(Exception):
     pass
@@ -101,20 +116,9 @@ class TLCancelled(Exception):
     """Загрузка отменена пользователем."""
 
 
-def is_tl_export(path):
-    """Файл, сгенерированный импортом TravelLine (канонический маппинг)."""
-    try:
-        base = str(path).replace('\\', '/').rsplit('/', 1)[-1]
-    except Exception:
-        return False
-    return base.startswith('TL_') and (
-        base.endswith('_data.xlsx') or base.endswith('_rooms.xlsx'))
-
-
-def tl_export_paths(tmpdir, code, year, quarter):
-    stem = f'TL_{code}_{year}{quarter}_'
-    return (tmpdir + '/' + stem + 'data.xlsx',
-            tmpdir + '/' + stem + 'rooms.xlsx')
+def tl_data_export_path(tmpdir, code, year, quarter):
+    """Путь к компактному API-представлению для просмотра и истории."""
+    return f'{tmpdir}/TL_{code}_{year}{quarter}_data.xlsx'
 
 
 def _campaign_name_key(value):
@@ -201,42 +205,6 @@ def period_preset_options(mode, quarter_start, quarter_end_exclusive):
         return options
 
     raise ValueError('Тип периода должен быть month, week или quarter.')
-
-
-def tl_import_cache_key(hotel_code, property_id, period_start, period_end,
-                        modified_since, campaigns_with_discount=None):
-    campaign_keys = sorted({_campaign_name_key(name) for name in
-                            _campaign_name_list(campaigns_with_discount)})
-    campaign_hash = hashlib.sha256(
-        json.dumps(campaign_keys, ensure_ascii=False).encode('utf-8')
-    ).hexdigest()[:12]
-    return (f'tlcache-v{TL_CACHE_VERSION}|{hotel_code}|{property_id}|'
-            f'{period_start}|{period_end}|{modified_since}|camp={campaign_hash}')
-
-
-def encode_tl_import_cache(rows, report):
-    """Сериализует только строки, нужные импорту (без сырого API JSON/контактов)."""
-    def default(value):
-        if hasattr(value, 'isoformat'):
-            return value.isoformat()
-        return str(value)
-    return json.dumps({'rows': rows, 'report': report}, ensure_ascii=False,
-                      default=default)
-
-
-def decode_tl_import_cache(payload):
-    """Восстанавливает строки кэша, включая Excel-совместимые даты."""
-    data = json.loads(payload)
-    rows, report = data['rows'], data['report']
-    for row in rows:
-        for col in (COL_IN, COL_OUT):
-            value = row.get(col)
-            if isinstance(value, str) and value:
-                try:
-                    row[col] = datetime.fromisoformat(value)
-                except ValueError:
-                    pass
-    return rows, report
 
 
 def _retry_after_seconds(value):
@@ -328,27 +296,38 @@ def get_token(client_id, secret, cancel_event=None):
         raise TLApiError(f'Не удалось получить токен ({e}).')
 
 
-def fetch_details(client_id, secret, property_id, depth='2024-01-01',
-                  progress=None, cancel_event=None,
+def fetch_details(client_id, secret, property_id, progress=None,
+                  cancel_event=None,
                   include_room_inventory=False, details_callback=None,
                   retain_details=True, details_batch_size=100,
                   period_start=None, period_end_exclusive=None,
-                  cached_details=None):
+                  staged_details=None):
     """Получает детали броней, при необходимости — номерной фонд.
 
-    Если переданы ``period_start`` и ``period_end_exclusive``, список броней
-    ищется через PMS PropertyReservation только в этом периоде, отдельно для
-    Active/Cancelled. Это не запускает полную историю. Без этих аргументов
-    действует прежний Read Reservation поток по ``lastModification``; при
-    ``depth=None`` он запрашивает всю доступную историю.
+    Обе границы выбранного периода обязательны. Список броней получается через
+    PMS PropertyReservation только за этот диапазон, отдельно для статусов
+    Active/Cancelled; загрузка полной истории не поддерживается.
 
     При ``include_room_inventory`` возвращается также ответ PMS API. Callback
-    ``details_callback`` получает партии деталей; ``cached_details`` содержит
-    уже сохранённые детали для возобновления загрузки без повторных запросов.
-    ``retain_details=False`` отключает накопление ответов в памяти.
+    ``details_callback`` получает партии деталей; ``staged_details`` содержит
+    детали, уже сохранённые для выбранного периода, чтобы продолжить загрузку
+    без повторных запросов. ``retain_details=False`` отключает накопление ответов
+    в памяти.
     progress(stage, done, total); HTTP 401 обновляет OAuth-токен один раз.
     Ошибки никогда не содержат client_secret.
     """
+    if period_start is None or period_end_exclusive is None:
+        raise ValueError('Для TravelLine API обязательно задайте выбранный период.')
+    try:
+        from_day = date.fromisoformat(str(period_start)[:10])
+        to_day = date.fromisoformat(str(period_end_exclusive)[:10])
+    except (TypeError, ValueError):
+        raise ValueError('Границы периода должны быть датами ГГГГ-ММ-ДД.')
+    if to_day <= from_day:
+        raise ValueError('Конец периода должен быть позже его начала.')
+    if (to_day - from_day).days > 365:
+        raise ValueError('TravelLine ограничивает поиск периода 365 днями.')
+
     def cancelled():
         return cancel_event is not None and cancel_event.is_set()
 
@@ -546,111 +525,66 @@ def fetch_details(client_id, secret, property_id, depth='2024-01-01',
             progress('inventory', 1, 1)
 
     summaries = []
-    period_query = period_start is not None or period_end_exclusive is not None
-    if period_query:
-        if period_start is None or period_end_exclusive is None:
-            raise ValueError('Для поиска по периоду нужны обе граничные даты.')
-        try:
-            from_day = date.fromisoformat(str(period_start)[:10])
-            to_day = date.fromisoformat(str(period_end_exclusive)[:10])
-        except (TypeError, ValueError):
-            raise ValueError('Границы периода должны быть датами ГГГГ-ММ-ДД.')
-        if to_day <= from_day:
-            raise ValueError('Конец периода должен быть позже его начала.')
-        if (to_day - from_day).days > 365:
-            raise ValueError('TravelLine ограничивает поиск периода 365 днями.')
-
-        seen_numbers = set()
-        for state in ('Active', 'Cancelled'):
-            page_token = None
-            seen_page_tokens = set()
-            page = 0
-            while True:
-                if cancelled():
-                    raise TLCancelled()
-                page += 1
-                params = {
-                    'state': state,
-                    'startAffectPeriodDateTime': f'{from_day.isoformat()}T00:00',
-                    'endAffectPeriodDateTime': f'{to_day.isoformat()}T00:00',
-                    'maxPageSize': 100,
-                }
-                if page_token:
-                    if page_token in seen_page_tokens:
-                        raise TLApiError(
-                            'TravelLine повторил pageToken поиска броней за период.')
-                    seen_page_tokens.add(page_token)
-                    params['pageToken'] = page_token
-                _, data = api_get(
-                    f'/api/pms/v2/properties/{property_id}/reservations/search',
-                    params,
-                    f'PMS API: список броней за период ({state}, страница {page})')
-                if cancelled():
-                    raise TLCancelled()
-                if not isinstance(data, dict):
-                    raise TLApiError(
-                        'TravelLine вернул некорректный ответ поиска броней за период.')
-                page_items = data.get('reservations') or []
-                if not isinstance(page_items, list):
-                    raise TLApiError(
-                        'TravelLine вернул некорректный список броней за период.')
-                for item in page_items:
-                    if not isinstance(item, dict):
-                        continue
-                    number = (item.get('number') or item.get('bookingNumber'))
-                    if number is None or str(number).strip() == '':
-                        raise TLApiError(
-                            'В поиске TravelLine за период отсутствует номер брони.')
-                    number = str(number)
-                    if number not in seen_numbers:
-                        summaries.append({'number': number})
-                        seen_numbers.add(number)
-                if progress:
-                    progress('list', len(summaries), 0)
-                if not data.get('hasNextPage'):
-                    break
-                page_token = data.get('nextPageToken')
-                if not page_token:
-                    raise TLApiError(
-                        'TravelLine сообщил о следующей странице, но не вернул nextPageToken.')
-                time.sleep(0.4)
-    else:
-        cont, page = None, 0
-        seen_tokens = set()
+    seen_numbers = set()
+    for state in ('Active', 'Cancelled'):
+        page_token = None
+        seen_page_tokens = set()
+        page = 0
         while True:
             if cancelled():
                 raise TLCancelled()
             page += 1
-            params = {'count': 1000}
-            if cont:
-                if cont in seen_tokens:
+            params = {
+                'state': state,
+                'startAffectPeriodDateTime': f'{from_day.isoformat()}T00:00',
+                'endAffectPeriodDateTime': f'{to_day.isoformat()}T00:00',
+                'maxPageSize': 100,
+            }
+            if page_token:
+                if page_token in seen_page_tokens:
                     raise TLApiError(
-                        'TravelLine повторил continueToken списка броней.')
-                seen_tokens.add(cont)
-                params['continueToken'] = cont
-            if depth:
-                params['lastModification'] = str(depth)[:10] + 'T00:00:00Z'
+                        'TravelLine повторил pageToken поиска броней за период.')
+                seen_page_tokens.add(page_token)
+                params['pageToken'] = page_token
             _, data = api_get(
-                f'/api/read-reservation/v1/properties/{property_id}/bookings',
-                params, f'Список броней (страница {page})')
+                f'/api/pms/v2/properties/{property_id}/reservations/search',
+                params,
+                f'PMS API: список броней за период ({state}, страница {page})')
             if cancelled():
                 raise TLCancelled()
-            summaries.extend(data.get('bookingSummaries', []))
+            if not isinstance(data, dict):
+                raise TLApiError(
+                    'TravelLine вернул некорректный ответ поиска броней за период.')
+            page_items = data.get('reservations') or []
+            if not isinstance(page_items, list):
+                raise TLApiError(
+                    'TravelLine вернул некорректный список броней за период.')
+            for item in page_items:
+                if not isinstance(item, dict):
+                    continue
+                number = item.get('number') or item.get('bookingNumber')
+                if number is None or str(number).strip() == '':
+                    raise TLApiError(
+                        'В поиске TravelLine за период отсутствует номер брони.')
+                number = str(number)
+                if number not in seen_numbers:
+                    summaries.append({'number': number})
+                    seen_numbers.add(number)
             if progress:
                 progress('list', len(summaries), 0)
-            if not data.get('hasMoreData'):
+            if not data.get('hasNextPage'):
                 break
-            cont = data.get('continueToken')
-            if not cont:
+            page_token = data.get('nextPageToken')
+            if not page_token:
                 raise TLApiError(
-                    'TravelLine сообщил о следующей странице, но не вернул continueToken.')
+                    'TravelLine сообщил о следующей странице, но не вернул nextPageToken.')
             time.sleep(0.4)
     details = []
     detail_batch = []
     batch_size = max(1, int(details_batch_size or 100))
     total = len(summaries)
-    cached_by_number = {
-        str(number): booking for number, booking in (cached_details or {}).items()
+    staged_by_number = {
+        str(number): booking for number, booking in (staged_details or {}).items()
         if isinstance(booking, dict)
     }
     detail_request_times = deque()
@@ -684,7 +618,7 @@ def fetch_details(client_id, secret, property_id, depth='2024-01-01',
             if not number:
                 raise TLApiError('В списке броней TravelLine отсутствует номер брони.')
             number = str(number)
-            booking = cached_by_number.get(number)
+            booking = staged_by_number.get(number)
             if booking is None:
                 wait_for_hourly_slot()
                 _, data = api_get(
@@ -741,8 +675,10 @@ def _discount_details(stay, campaigns_with_discount=None):
     По принятому бизнес-правилу сумма скидки добавляется обратно в налоговую
     базу. Это расчётная корректировка, а не отдельная комиссия из API. Названия
     из ручного списка — исключения: для них цена остаётся
-    со скидкой. Дату скидки по-прежнему выводим только при единственном
-    совпадении агрегированной скидки с группой nightly rates.
+    со скидкой. Даты для roomStay определяются только при однозначном совпадении
+    одной скидки с группой ставок ``dailyRates``; из общего итога брони и
+    пропорционально даты не распределяются. Эти даты нужны для частичного
+    периода; если совпадения нет, скидка не раскладывается по ночам.
     """
     total = stay.get('total') or {}
     discounts = total.get('discounts') or []
@@ -1665,66 +1601,41 @@ def bookings_to_rows(details, qs, qe, accommodation_inventory=None,
     return rows, rep
 
 def write_data_workbook(rows, path):
+    """Write the compact API extract for viewing/history, not as an input file."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = 'Брони'
-    cols = [COL_GUEST, COL_PRICE, COL_IN, COL_OUT, COL_SOURCE, COL_CAT,
-            COL_BRON, COL_NIGHTS, COL_TARIFF, COL_SVC, COL_SVC_NAME,
-            COL_SVC_EXTENSION, COL_TOTAL, COL_ROOM, COL_CORPUS,
-            COL_TL_DISCOUNT, COL_TL_DISCOUNT_PERCENT,
-            COL_TL_DISCOUNT_DATES, COL_TL_DAILY_SUM, COL_TL_DAILY_CHECK,
-            COL_TL_DISCOUNT_CAMPAIGN, COL_TL_DISCOUNT_ADDED,
-            COL_TL_DISCOUNT_RETAINED, COL_TL_DISCOUNT_RULE,
-            COL_TL_TAX_BASE, COL_TL_PERIOD_PRICE, COL_TL_PERIOD_STATUS]
+    cols = list(TL_DATA_COLUMNS)
     ws.append(cols)
-    for r in rows:
-        values = []
-        for column in cols:
-            value = r.get(column)
-            if column == COL_ROOM and isinstance(value, str):
-                # pandas may coerce text labels like "001" to the integer 1
-                # when it later reads the workbook; preserve the exact API label.
-                value = ROOM_LABEL_TEXT_PREFIX + value
-            values.append(value)
-        ws.append(values)
-    for col in ('C', 'D'):
-        for cell in ws[col][1:]:
-            if isinstance(cell.value, datetime):
-                cell.number_format = 'DD.MM.YYYY HH:MM'
-    for col in ('P', 'S', 'V', 'W', 'Y', 'Z'):
-        for cell in ws[col][1:]:
-            cell.number_format = '#,##0.00'
-    # Room assignment is consumed by the processor but kept out of the way
-    # in the source workbook.
-    for column in ('N', 'O'):
-        ws.column_dimensions[column].hidden = True
-    wb.save(path)
-
-
-def write_rooms_workbook(rows, path):
-    """Пишет доступные из API имя гостя, номер и корпус для проверки.
-
-    Неприсвоенные и не найденные в номерном фонде roomId остаются пустыми.
-    """
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = 'Номера'
-    ws.append(['ФИО', COL_ROOM, COL_CORPUS, COL_BUILDING_NAME, COL_BRON,
-               COL_IN, COL_OUT])
     for row in rows or []:
-        guests = [name.strip() for name in
-                  re.split(r'[,;\n]+', str(row.get(COL_GUEST) or ''))
-                  if name.strip()]
-        if not guests:
-            guests = ['']
-        for guest in guests:
-            ws.append([guest, row.get(COL_ROOM), row.get(COL_CORPUS),
-                       row.get(COL_BUILDING_NAME) or '', row.get(COL_BRON),
-                       row.get(COL_IN), row.get(COL_OUT)])
-    for column in ('F', 'G'):
-        for cell in ws[column][1:]:
-            if isinstance(cell.value, datetime):
+        ws.append([row.get(column) for column in cols])
+
+    date_columns = {COL_IN, COL_OUT}
+    money_columns = {
+        COL_PRICE, COL_SVC, COL_SVC_EXTENSION,
+        COL_TL_DISCOUNT_ADDED, COL_TL_DISCOUNT_RETAINED,
+        COL_TL_TAX_BASE, COL_TL_PERIOD_PRICE,
+    }
+    widths = {
+        COL_GUEST: 34, COL_PRICE: 18, COL_IN: 20, COL_OUT: 20,
+        COL_SOURCE: 28, COL_CAT: 28, COL_BRON: 28, COL_NIGHTS: 10,
+        COL_TARIFF: 30, COL_SVC: 16, COL_SVC_NAME: 48,
+        COL_SVC_EXTENSION: 22, COL_TL_DISCOUNT_CAMPAIGN: 32,
+        COL_TL_DISCOUNT_ADDED: 24, COL_TL_DISCOUNT_RETAINED: 24,
+        COL_TL_DISCOUNT_RULE: 54, COL_TL_TAX_BASE: 22,
+        COL_TL_PERIOD_PRICE: 28, COL_TL_PERIOD_STATUS: 48,
+    }
+    for index, column in enumerate(cols, 1):
+        letter = openpyxl.utils.get_column_letter(index)
+        ws.column_dimensions[letter].width = widths.get(column, 18)
+        for cell in ws[letter][1:]:
+            if column in date_columns and isinstance(cell.value, datetime):
                 cell.number_format = 'DD.MM.YYYY HH:MM'
+            elif column in money_columns:
+                cell.number_format = '#,##0.00'
+    ws.freeze_panes = 'A2'
+    if ws.max_row > 1:
+        ws.auto_filter.ref = ws.dimensions
     wb.save(path)
 
 
@@ -1782,12 +1693,13 @@ def _inspection_redact(value):
 
 
 def write_api_inspection_workbook(rows, report, path, details=None,
+                                  details_source=None,
                                   accommodation_inventory=None):
-    """Создаёт открытую пользователю книгу с экспортом и сырой диагностикой.
+    """Создаёт книгу просмотра и диагностики API-ответа выбранного периода.
 
-    В кэше TravelLine хранятся только подготовленные строки. Если ``details``
-    отсутствует, книга честно помечает, что исходные API поля доступны только
-    после выбора «Обновить из TravelLine».
+    ``details`` содержит полный ответ TravelLine, полученный сейчас или
+    восстановленный из локального снимка выбранного периода. Эта функция не
+    читает БД самостоятельно; если детали не переданы, это явно отмечается.
     """
     wb = openpyxl.Workbook()
     summary = wb.active
@@ -1798,31 +1710,25 @@ def write_api_inspection_workbook(rows, report, path, details=None,
     period_allocation = (report or {}).get('period_allocation') or {}
     period_warnings = (report or {}).get('period_warnings') or []
 
-    def stat_value(key):
-        return stats.get(key, '—' if details is None else 0)
-
+    source_label = (details_source or 'Ответ TravelLine для выбранного периода') \
+        if details is not None else 'Ответ API выбранного периода не передан'
     summary_rows = [
-        ('Источник', 'Свежий ответ TravelLine' if details is not None
-         else 'Локальный кэш (без исходных ответов API)'),
-        ('Брони в ответе API', len(details) if details is not None else 'нет в кэше'),
+        ('Источник полного ответа API', source_label),
+        ('Брони в полном ответе выбранного периода',
+         len(details) if details is not None else 'не переданы'),
         ('Подготовлено строк для приложения', len(rows or [])),
         ('Выбранный период ночей',
          f"{period_info.get('start', '—')} — "
          f"{period_info.get('end_inclusive', '—')} (выездная дата не ночь)"),
+        ('Физический номер и корпус',
+         'Подставляются только из выбранного файла «Номера»; API-инвентарь '
+         'ниже показан для диагностики и в отчёт не переносится.'),
         ('Частичных проживаний распределено по dailyRates',
          period_allocation.get('allocated_partial_stays', 0)),
         ('Частичных проживаний пропущено без точного распределения',
          period_allocation.get('skipped_partial_stays', 0)),
         ('Допуслуг без даты не включено в частичные периоды',
          period_allocation.get('undated_services', 0)),
-        ('Комнат в извлечённом API-инвентаре', stats.get('inventory_rooms', 0)),
-        ('Проживаний сопоставлено с номером', stats.get('assigned', 0)),
-        ('Проживаний без номера', stats.get('unassigned', 0)),
-        ('Проживаний с roomId/room', stat_value('room_id_present')),
-        ('Проживаний без roomId/room', stat_value('room_id_missing')),
-        ('ID не найден в инвентаре', stat_value('room_id_not_in_inventory')),
-        ('Комната найдена, но нет отображаемого номера',
-         stat_value('inventory_no_display')),
         ('Проживаний со скидкой TravelLine',
          discount_stats.get('stays_with_discount', 0)),
         ('Общая скидка TravelLine, ₽',
@@ -1848,8 +1754,9 @@ def write_api_inspection_workbook(rows, report, path, details=None,
     ]
     if details is None:
         summary_rows.append((
-            'Важно', 'Кэш содержит только готовые строки; выберите '
-            '«Обновить из TravelLine», чтобы получить исходные roomId и инвентарь.'))
+            'Важно', 'Полные ответы API сохраняются локально только для '
+            'выбранного периода; для диагностики передайте детали этого снимка '
+            'или загрузите период из TravelLine.'))
     for row_index, item in enumerate(summary_rows, 1):
         summary.append(item)
         if item[0].endswith('₽'):
@@ -1880,37 +1787,30 @@ def write_api_inspection_workbook(rows, report, path, details=None,
         period_sheet.column_dimensions[column].width = width
 
     data_sheet = wb.create_sheet('Данные')
-    data_columns = [COL_GUEST, COL_PRICE, COL_IN, COL_OUT, COL_SOURCE, COL_CAT,
-                    COL_BRON, COL_NIGHTS, COL_TARIFF, COL_SVC, COL_SVC_NAME,
-                    COL_SVC_EXTENSION, COL_TOTAL, COL_ROOM, COL_CORPUS,
-                    COL_BUILDING_NAME, COL_TL_DISCOUNT,
-                    COL_TL_DISCOUNT_PERCENT, COL_TL_DISCOUNT_DATES,
-                    COL_TL_DAILY_SUM, COL_TL_DAILY_CHECK,
-                    COL_TL_DISCOUNT_CAMPAIGN, COL_TL_DISCOUNT_ADDED,
-                    COL_TL_DISCOUNT_RETAINED, COL_TL_DISCOUNT_RULE,
-                    COL_TL_TAX_BASE, COL_TL_PERIOD_PRICE,
-                    COL_TL_PERIOD_STATUS]
+    data_columns = list(TL_DATA_COLUMNS)
     data_sheet.append(data_columns)
     for row in rows or []:
         data_sheet.append([row.get(column) for column in data_columns])
-    for col in ('Q', 'T', 'W', 'X', 'Z', 'AA'):
-        for cell in data_sheet[col][1:]:
-            cell.number_format = '#,##0.00'
-
-    rooms_sheet = wb.create_sheet('Номера')
-    rooms_sheet.append(['ФИО', COL_ROOM, COL_CORPUS,
-                        COL_BUILDING_NAME, COL_BRON, COL_IN, COL_OUT])
-    for row in rows or []:
-        guests = [name.strip() for name in
-                  re.split(r'[,;\n]+', str(row.get(COL_GUEST) or ''))
-                  if name.strip()]
-        if not guests:
-            guests = ['']
-        for guest in guests:
-            rooms_sheet.append([guest, row.get(COL_ROOM), row.get(COL_CORPUS),
-                                row.get(COL_BUILDING_NAME) or '',
-                                row.get(COL_BRON), row.get(COL_IN),
-                                row.get(COL_OUT)])
+    money_columns = {
+        COL_PRICE, COL_SVC, COL_SVC_EXTENSION,
+        COL_TL_DISCOUNT_ADDED, COL_TL_DISCOUNT_RETAINED,
+        COL_TL_TAX_BASE, COL_TL_PERIOD_PRICE,
+    }
+    widths = {
+        COL_GUEST: 34, COL_PRICE: 18, COL_IN: 20, COL_OUT: 20,
+        COL_SOURCE: 28, COL_CAT: 28, COL_BRON: 28, COL_NIGHTS: 10,
+        COL_TARIFF: 30, COL_SVC: 16, COL_SVC_NAME: 48,
+        COL_SVC_EXTENSION: 22, COL_TL_DISCOUNT_CAMPAIGN: 32,
+        COL_TL_DISCOUNT_ADDED: 24, COL_TL_DISCOUNT_RETAINED: 24,
+        COL_TL_DISCOUNT_RULE: 54, COL_TL_TAX_BASE: 22,
+        COL_TL_PERIOD_PRICE: 28, COL_TL_PERIOD_STATUS: 48,
+    }
+    for index, column in enumerate(data_columns, 1):
+        letter = openpyxl.utils.get_column_letter(index)
+        data_sheet.column_dimensions[letter].width = widths.get(column, 18)
+        if column in money_columns:
+            for cell in data_sheet[letter][1:]:
+                cell.number_format = '#,##0.00'
 
     inventory_sheet = wb.create_sheet('Номерной фонд API')
     inventory_headers = [
@@ -2000,7 +1900,9 @@ def write_api_inspection_workbook(rows, report, path, details=None,
         '№ брони', '№ проживания', 'pmsRoomStayId', 'roomId', 'room',
         'roomTypeId', 'roomType', 'Заезд API', 'Выезд API', 'Все ключи roomStay',
         'Поля размещения (JSON)', 'roomId использован из',
-        'Результат сопоставления', 'Номер из инвентаря', 'Корпус',
+        'Результат сопоставления',
+        'Номер из API-инвентаря (диагностика, не отчёт)',
+        'Корпус из API-инвентаря (диагностика, не отчёт)',
         'Скидки API: название/тип/процент/сумма',
     ])
     room_map, room_labels = _accommodation_room_maps(accommodation_inventory)
@@ -2056,16 +1958,13 @@ def write_api_inspection_workbook(rows, report, path, details=None,
                 ])
     if details is None:
         stays_sheet.append([
-            'Сырые проживания не сохранены в кэше. Нажмите «Обновить из TravelLine».'])
+            'Полный ответ API выбранного периода не передан в эту книгу.'])
     elif stays_sheet.max_row == 1:
         stays_sheet.append(['В API-ответе нет roomStays.'])
 
     default_widths = {
-        'Данные': [26, 16, 20, 20, 26, 28, 26, 10, 28, 14, 48, 20,
-                   16, 16, 12, 28, 18, 24, 38, 16, 34, 42, 16, 16, 58, 20],
-        'Номера': [32, 16, 12, 28, 28, 22, 22],
         'Номерной фонд API': [12, 18, 28, 18, 24, 28, 28, 22, 22, 18, 26, 72],
-        'Проживания API': [28, 12, 28, 32, 32, 24, 32, 24, 24, 54, 72, 18, 36, 20, 14, 60],
+        'Проживания API': [28, 12, 28, 32, 32, 24, 32, 24, 24, 54, 72, 18, 36, 26, 26, 60],
     }
     for worksheet in wb.worksheets:
         worksheet.freeze_panes = 'A2' if worksheet.max_row > 1 else 'A1'
@@ -2073,13 +1972,4 @@ def write_api_inspection_workbook(rows, report, path, details=None,
             worksheet.auto_filter.ref = worksheet.dimensions
         for index, width in enumerate(default_widths.get(worksheet.title, []), 1):
             worksheet.column_dimensions[openpyxl.utils.get_column_letter(index)].width = width
-    wb.save(path)
-
-
-def write_rooms_stub(path):
-    """Совместимая пустая заглушка для импорта отелей без номерного фонда."""
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = 'Номера'
-    ws.append(['ФИО', COL_ROOM])
     wb.save(path)

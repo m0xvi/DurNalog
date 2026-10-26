@@ -36,6 +36,9 @@ class ProcessView(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         self.app = app
         self.hotel_id = "chai"
+        self.tl_api_rows = None
+        self.tl_export_path = None
+        self.tl_api_period = None
 
         self.header = ctk.CTkFrame(self, fg_color="transparent")
         self.header.pack(fill="x", pady=(0, 14))
@@ -87,53 +90,70 @@ class ProcessView(ctk.CTkFrame):
         head.pack(fill="x", padx=16, pady=(14, 8))
         self.step1 = StepBadge(head, "1")
         self.step1.pack(side="left")
-        ctk.CTkLabel(
-            head, text="  Исходные файлы", font=_f("h3"), text_color=COLORS["text"]
-        ).pack(side="left")
-        ctk.CTkLabel(
-            head, text="Excel · xlsx / xls", font=_f("xs"), text_color=COLORS["muted"]
-        ).pack(side="right")
+        self.files_title_lbl = ctk.CTkLabel(
+            head, text="  Источники данных", font=_f("h3"), text_color=COLORS["text"]
+        )
+        self.files_title_lbl.pack(side="left")
+        self.input_hint_lbl = ctk.CTkLabel(
+            head, text="", font=_f("xs"), text_color=COLORS["muted"])
+        self.input_hint_lbl.pack(side="right")
 
         body = ctk.CTkFrame(card, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=16, pady=(0, 16))
 
+        self.api_source_card = ctk.CTkFrame(
+            body, fg_color=COLORS["accent_soft"], corner_radius=10)
+        self.api_source_title = ctk.CTkLabel(
+            self.api_source_card, text="Источник данных — TravelLine API",
+            anchor="w", font=_f("ui_b"), text_color=COLORS["text"])
+        self.api_source_title.pack(anchor="w", padx=12, pady=(10, 2))
+        self.api_source_note = ctk.CTkLabel(
+            self.api_source_card,
+            text=('Брони, даты, тарифы, суммы, скидки и допуслуги загружаются '
+                  'из API за выбранный период. Файл используется только для '
+                  'физического номера комнаты и корпуса.'),
+            anchor="w", justify="left", wraplength=440, font=_f("sm"),
+            text_color=COLORS["muted"])
+        self.api_source_note.pack(anchor="w", fill="x", padx=12, pady=(0, 6))
+        self.api_status_lbl = ctk.CTkLabel(
+            self.api_source_card, text="Период ещё не загружен",
+            anchor="w", font=_f("xs_b"), text_color=COLORS["faint"])
+        self.api_status_lbl.pack(anchor="w", padx=12, pady=(0, 10))
+
         self.drop_data = DropZone(
             body,
             "Данные — брони",
-            "Выгрузка броней: даты, сумма, источник, гости",
+            "Файл отчёта UCS Shelter для «Усадьбы»",
             on_pick=self._pick_data,
         )
-        self.drop_data.pack(fill="x", pady=(0, 8))
 
         self.drop_rooms = DropZone(
             body,
             "Номера — расселение",
-            "TravelLine ArrivalsReport: бронь, даты, комната",
+            "Только физический номер/корпус: бронь, даты, комната",
             on_pick=self._pick_rooms,
         )
-        self.drop_rooms.pack(fill="x", pady=(0, 10))
 
         btns = ctk.CTkFrame(body, fg_color="transparent")
         btns.pack(fill="x")
-        GhostButton(
+        self.data_map_btn = GhostButton(
             btns,
             "Колонки «Данные»",
             command=lambda: self.app.open_column_map("data"),
             width=160,
-        ).pack(side="left", padx=(0, 8))
-        GhostButton(
+        )
+        self.rooms_map_btn = GhostButton(
             btns,
             "Колонки «Номера»",
             command=lambda: self.app.open_column_map("rooms"),
             width=160,
-        ).pack(side="left")
+        )
         self.tl_btn = GhostButton(
             btns,
             "↓ TravelLine",
             command=lambda: self.app.hook_tl_import(self.hotel_id),
             width=160,
         )
-        self.tl_btn.pack(side="left", padx=(8, 0))
         self.tl_inspection_path = None
         self.tl_preview_row = ctk.CTkFrame(body, fg_color="transparent")
         self.tl_preview_btn = GhostButton(
@@ -178,6 +198,7 @@ class ProcessView(ctk.CTkFrame):
             dynamic_resizing=False,
         )
         self.qseg.pack(side="left", fill="x", expand=True, padx=(0, 0))
+        self.qseg.configure(command=lambda _value: self._sync_run())
         self.qseg.set("III")
         self.year = ctk.CTkEntry(
             row,
@@ -191,6 +212,7 @@ class ProcessView(ctk.CTkFrame):
         )
         self.year.pack(side="left", padx=(8, 0))
         self.year.insert(0, "2026")
+        self.year.bind("<KeyRelease>", lambda _event: self._sync_run())
 
         self.dups_var = tk.BooleanVar(value=True)
         chk_row = ctk.CTkFrame(body, fg_color="transparent")
@@ -240,6 +262,12 @@ class ProcessView(ctk.CTkFrame):
         h = HOTELS[hotel_id]
         self.title_lbl.configure(text=h["title"])
         self.sub_lbl.configure(text=h["sub"])
+        if hotel_id in ("chai", "dona"):
+            self.files_title_lbl.configure(text="  Источники данных")
+            self.input_hint_lbl.configure(text="TravelLine API · Excel для номеров")
+        else:
+            self.files_title_lbl.configure(text="  Исходный файл")
+            self.input_hint_lbl.configure(text="Excel · xlsx / xls")
         for ch in self.chips.winfo_children():
             ch.destroy()
         for fg, tc, text in h["chips"]:
@@ -249,23 +277,34 @@ class ProcessView(ctk.CTkFrame):
         self.stat_dup.set_values(h["dup"], "дубли · фиолетовые строки")
         self.drop_data.clear()
         self.drop_rooms.clear()
+        self.tl_api_rows = None
+        self.tl_export_path = None
+        self.tl_api_period = None
+        self.api_status_lbl.configure(text="Период ещё не загружен")
         self.tl_inspection_path = None
         self.tl_preview_btn.configure(state="disabled")
         self.step1.set_done(False)
         self.step2.set_done(False)
-        self._sync_run()
-        # TravelLine есть у Чайковского и Доны; у Усадьбы другая PMS.
+
+        # Чайковский и Дона: API — единственный источник бронирований.
+        # Файл можно выбрать только для физических номеров/корпуса.
         if hotel_id in ("chai", "dona"):
-            self.tl_btn.pack(side="left", padx=(8, 0))
+            self.drop_data.pack_forget()
+            self.api_source_card.pack(fill="x", pady=(0, 8))
+            self.drop_rooms.pack(fill="x", pady=(0, 10))
+            self.data_map_btn.pack_forget()
+            self.rooms_map_btn.pack(side="left", padx=(0, 8))
+            self.tl_btn.pack(side="left")
             self.tl_preview_row.pack(fill="x", pady=(6, 0))
         else:
+            self.api_source_card.pack_forget()
+            self.drop_data.pack(fill="x", pady=(0, 8))
+            self.drop_rooms.pack_forget()
+            self.data_map_btn.pack_forget()
+            self.rooms_map_btn.pack_forget()
             self.tl_btn.pack_forget()
             self.tl_preview_row.pack_forget()
-        # Файл номеров у Доны/Усадьбы не обязателен — зона остаётся, чуть бледнее.
-        if h["needs_rooms"]:
-            self.drop_rooms.configure(fg_color=COLORS["drop"])
-        else:
-            self.drop_rooms.configure(fg_color="#F3F5F8")
+        self._sync_run()
 
     def _pick_data(self, zone: DropZone) -> None:
         path = filedialog.askopenfilename(
@@ -282,33 +321,75 @@ class ProcessView(ctk.CTkFrame):
     def _pick_rooms(self, zone: DropZone) -> None:
         path = filedialog.askopenfilename(
             parent=self.app,
-            title="Номера — TravelLine ArrivalsReport или файл API",
+            title="Номера — файл физического расселения",
             filetypes=[("Excel", "*.xlsx *.xls"), ("Все файлы", "*.*")],
         )
         if path:
             zone.set_path(path)
-            self.app.set_status("Файл номеров выбран")
+            self.app.set_status("Файл физических номеров выбран")
+            self._sync_run()
 
-    def set_tl_files(self, data_path: str, rooms_path: str,
-                     inspection_path: str | None = None) -> None:
-        self.drop_data.set_path(data_path)
-        self.drop_rooms.set_path(rooms_path)
+    def set_tl_data(self, rows: list[dict], data_path: str,
+                    inspection_path: str | None = None, *,
+                    quarter: str, year: str, period_start: str,
+                    period_end_exclusive: str) -> None:
+        self.tl_api_rows = list(rows or [])
+        self.tl_export_path = data_path
+        self.tl_api_period = {
+            "quarter": str(quarter), "year": str(year),
+            "period_start": period_start,
+            "period_end_exclusive": period_end_exclusive,
+        }
+        end_inclusive = period_end_exclusive
+        try:
+            from datetime import date, timedelta
+            end_inclusive = (date.fromisoformat(period_end_exclusive)
+                             - timedelta(days=1)).isoformat()
+        except (TypeError, ValueError):
+            pass
+        self.api_status_lbl.configure(
+            text=(f"Подготовлено строк: {len(self.tl_api_rows)} · "
+                  f"{period_start} — {end_inclusive} · {quarter} кв. {year}"))
         self.tl_inspection_path = inspection_path
         self.tl_preview_btn.configure(
             state="normal" if inspection_path else "disabled")
-        self.step1.set_done(True)
+        self.step1.set_done(bool(self.tl_api_rows))
         self._sync_run()
 
     def _sync_run(self) -> None:
-        ready = bool(self.drop_data.path)
+        if self.hotel_id in ("chai", "dona"):
+            period_matches = bool(
+                self.tl_api_period
+                and self.tl_api_period.get("quarter") == self.qseg.get()
+                and self.tl_api_period.get("year") == self.year.get().strip())
+            ready = bool(self.tl_api_rows) and period_matches
+        else:
+            ready = bool(self.drop_data.path)
         if ready:
             self.run_btn.configure(state="normal", fg_color=COLORS["green"])
         else:
             self.run_btn.configure(state="disabled", fg_color=COLORS["green_dis"])
 
     def _run(self) -> None:
-        if not self.drop_data.path:
-            messagebox.showwarning("Турналог", "Выберите файл «Данные».", parent=self.app)
+        api_mode = self.hotel_id in ("chai", "dona")
+        if api_mode:
+            if not self.tl_api_rows:
+                messagebox.showwarning(
+                    "TravelLine",
+                    "Сначала загрузите данные нужного периода кнопкой «↓ TravelLine».",
+                    parent=self.app)
+                return
+            if (not self.tl_api_period
+                    or self.tl_api_period.get("quarter") != self.qseg.get()
+                    or self.tl_api_period.get("year") != self.year.get().strip()):
+                messagebox.showwarning(
+                    "TravelLine",
+                    "Загруженные API-данные относятся к другому кварталу/году. "
+                    "Повторно загрузите выбранный период.", parent=self.app)
+                return
+        elif not self.drop_data.path:
+            messagebox.showwarning(
+                "Турналог", "Выберите файл данных для «Усадьбы».", parent=self.app)
             return
         dest = filedialog.asksaveasfilename(
             parent=self.app,
@@ -321,12 +402,15 @@ class ProcessView(ctk.CTkFrame):
             return
         self.app.hook_process(
             hotel_id=self.hotel_id,
-            data_path=self.drop_data.path,
-            rooms_path=self.drop_rooms.path,
+            data_path=None if api_mode else self.drop_data.path,
+            rooms_path=self.drop_rooms.path if api_mode else None,
             quarter=self.qseg.get(),
             year=self.year.get().strip(),
             check_dups=self.dups_var.get(),
             dest_path=dest,
+            api_rows=self.tl_api_rows if api_mode else None,
+            api_export_path=self.tl_export_path if api_mode else None,
+            api_period=self.tl_api_period if api_mode else None,
         )
         self.step2.set_done(True)
 

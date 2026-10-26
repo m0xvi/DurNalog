@@ -46,6 +46,10 @@ TCH_ROOMS_SCHEMA = [
          aliases=['выезд', 'дата выезда', 'убытие', 'departure']),
 ]
 
+# Для объектов TravelLine формат файла расселения одинаковый; брони остаются
+# только из API, этот файл поставляет физические номера и корпус.
+DNA_ROOMS_SCHEMA = [dict(field) for field in TCH_ROOMS_SCHEMA]
+
 # Дона: те же поля, но «Категория номера» необязательна
 DNA_DATA_SCHEMA = [
     dict(f, required=(f['required'] and f['key'] != 'category'))
@@ -58,8 +62,10 @@ def required_keys(schema):
 
 # Слоты с настраиваемым сопоставлением колонок.
 # Усадьбы здесь нет: структура её отчёта фиксированная.
-SCHEMAS = {('tch', 'data'): TCH_DATA_SCHEMA, ('tch', 'rooms'): TCH_ROOMS_SCHEMA,
-           ('dna', 'data'): DNA_DATA_SCHEMA}
+# Только ручные файлы физических номеров требуют сопоставления. Брони и
+# финансовые поля Чайковского/Доны берутся из TravelLine API.
+SCHEMAS = {('tch', 'rooms'): TCH_ROOMS_SCHEMA,
+           ('dna', 'rooms'): DNA_ROOMS_SCHEMA}
 
 
 def needs_mapping(code, slot):

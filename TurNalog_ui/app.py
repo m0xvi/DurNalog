@@ -262,12 +262,15 @@ class TurNalogApp(ctk.CTk):
     def hook_process(
         self,
         hotel_id: str,
-        data_path: str,
+        data_path: str | None,
         rooms_path: str | None,
         quarter: str,
         year: str,
         check_dups: bool,
         dest_path: str,
+        api_rows=None,
+        api_export_path: str | None = None,
+        api_period: dict | None = None,
     ) -> None:
         self.set_status("Обработка… (GUI-заглушка)")
         messagebox.showinfo(

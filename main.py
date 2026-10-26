@@ -35,9 +35,8 @@ from agents import migrate_agents, match_agent
 from tax import TaxParams
 from db import HistoryDB, set_db_path, default_db_path
 from schemas import SCHEMAS, needs_mapping
-from tl_client import (TL_DATA_MAP, TL_EXTRA, TL_ROOMS_MAP,
-                       is_tl_export, tl_inspection_path,
-                       write_api_inspection_workbook)
+from tl_client import (TL_DATA_MAP, TL_EXTRA, tl_data_export_path,
+                       tl_inspection_path, write_api_inspection_workbook)
 from core import (read_table, read_headers, mapping_valid,
                   complete_mapping, mapping_with_guessed_defaults,
                   pack_originals, open_in_system,
@@ -51,7 +50,7 @@ from updater import (UpdateError, check_for_updates, download_release,
                      verify_package)
 from ui_theme import COLORS as UI  # палитра боевых диалогов
 
-APP_VERSION = "3.40"
+APP_VERSION = "3.41"
 
 ID2CODE = {'chai': 'tch', 'dona': 'dna', 'usadba': 'usd'}
 CODE2ID = {'tch': 'chai', 'dna': 'dona', 'usadba': 'usadba'}
@@ -655,9 +654,8 @@ class RealApp(TurNalogApp):
     # ---------- импорт из TravelLine ----------
     def hook_tl_import(self, hotel_id):
         from tl_client import (TLApiError, TLCancelled, bookings_to_rows,
-                               fetch_details, tl_export_paths,
-                               write_data_workbook, write_rooms_stub,
-                               write_rooms_workbook)
+                               fetch_details, tl_data_export_path,
+                               write_data_workbook)
         if getattr(self, '_tl_busy', False):
             messagebox.showinfo('TravelLine', 'Загрузка уже идёт.',
                                 parent=self)
@@ -711,7 +709,7 @@ class RealApp(TurNalogApp):
             save_config(self.cfg)
             return True
 
-        # Property ID is needed to locate the cached copy of this period.
+        # Property ID is needed to locate the saved snapshot for this period.
         if not property_id or not property_id.isdigit():
             if not configure_travelline():
                 return
@@ -724,7 +722,7 @@ class RealApp(TurNalogApp):
         except Exception as exc:
             log.exception('tl_archive_stats')
             messagebox.showerror(
-                'TravelLine', f'Не удалось прочитать локальный архив:\n{exc}',
+                'TravelLine', f'Не удалось прочитать снимок периода:\n{exc}',
                 parent=self)
             return
 
@@ -736,8 +734,8 @@ class RealApp(TurNalogApp):
             return
         sync_requested = action == 'sync'
 
-        # Credentials are only required for a sync. A completed archive can be
-        # filtered locally even while offline or after credentials are removed.
+        # Credentials are only required for a sync. A completed selected-period
+        # snapshot can be filtered locally while offline or after credentials are removed.
         if sync_requested and not (tl_cfg.get('client_id')
                                    and tl_cfg.get('client_secret')):
             previous_property_id = property_id
@@ -757,7 +755,7 @@ class RealApp(TurNalogApp):
                     log.exception('tl_archive_stats_after_config')
                     messagebox.showerror(
                         'TravelLine',
-                        f'Не удалось прочитать архив этого объекта:\n{exc}',
+                        f'Не удалось прочитать снимок этого периода:\n{exc}',
                         parent=self)
                     return
                 archive_dialog = TlArchiveDialog(
@@ -800,8 +798,8 @@ class RealApp(TurNalogApp):
                                     f'TravelLine: список периода ({done})…')))
                         elif stage == 'inventory':
                             self.after(0, lambda: (
-                                prog.set_stage('Загрузка комнат и корпусов…'),
-                                self.set_status('TravelLine: номерной фонд…')))
+                                prog.set_stage('Загрузка API-инвентаря для диагностики…'),
+                                self.set_status('TravelLine: API-инвентарь…')))
                         elif stage == 'rate_limit':
                             self.after(0, lambda: (
                                 prog.set_stage(
@@ -838,7 +836,7 @@ class RealApp(TurNalogApp):
                             include_room_inventory=include_inventory,
                             details_callback=save_staged_details,
                             details_batch_size=25,
-                            cached_details=staged_details,
+                            staged_details=staged_details,
                             period_start=qs, period_end_exclusive=qe)
                     except TLApiError as inventory_error:
                         inventory_error_text = str(inventory_error).casefold()
@@ -856,7 +854,7 @@ class RealApp(TurNalogApp):
                             include_room_inventory=False,
                             details_callback=save_staged_details,
                             details_batch_size=25,
-                            cached_details=staged_details,
+                            staged_details=staged_details,
                             period_start=qs, period_end_exclusive=qe)
                         include_inventory = False
 
@@ -867,15 +865,13 @@ class RealApp(TurNalogApp):
                     if cancel_event.is_set():
                         raise TLCancelled()
                     # Store a completed snapshot only after all period details
-                    # have arrived, so cancellation/failure leaves old cache intact.
+                    # have arrived, so cancellation/failure leaves old snapshot intact.
                     with HistoryDB() as db:
                         db.replace_travelline_archive_snapshot(
                             code, property_id, qs, qe, details)
                         if room_inventory is not None:
                             db.put_travelline_inventory(
                                 code, property_id, room_inventory)
-                        db.delete_travelline_caches_for_property(
-                            code, property_id)
                         details = db.get_travelline_archive_snapshot_bookings(
                             code, property_id, qs, qe) or []
                         if code == 'tch':
@@ -897,24 +893,21 @@ class RealApp(TurNalogApp):
 
             if code == 'tch' and room_inventory is None and not inventory_warning:
                 inventory_warning = (
-                    'Локальный номерной фонд ещё не сохранён. '
-                    'Для заполнения комнат и корпусов выполните синхронизацию.')
+                    'API-инвентарь комнат и корпусов ещё не сохранён для '
+                    'диагностики; физические значения берутся из ручного файла.')
+            # API room IDs/inventory remain available in the raw inspection,
+            # but physical room/corpus fields for the tax report are sourced
+            # only from the manually selected room-assignment file.
             rows, rep = bookings_to_rows(
-                details, qs, qe, accommodation_inventory=room_inventory,
+                details, qs, qe, accommodation_inventory=None,
                 campaigns_with_discount=(
                     tl_cfg.get('campaigns_with_discount') or []))
             if cancel_event.is_set():
                 raise TLCancelled()
 
-            data_path, rooms_path = tl_export_paths(
+            data_path = tl_data_export_path(
                 tempfile.gettempdir(), code, y, quarter)
             write_data_workbook(rows, data_path)
-            if cancel_event.is_set():
-                raise TLCancelled()
-            if code == 'tch':
-                write_rooms_workbook(rows, rooms_path)
-            else:
-                write_rooms_stub(rooms_path)
             if cancel_event.is_set():
                 raise TLCancelled()
             inspection_path = tl_inspection_path(
@@ -922,6 +915,9 @@ class RealApp(TurNalogApp):
             try:
                 write_api_inspection_workbook(
                     rows, rep, inspection_path, details=details,
+                    details_source=(
+                        'Свежий ответ TravelLine API' if sync_requested else
+                        'Локальный снимок выбранного периода'),
                     accommodation_inventory=room_inventory)
             except Exception:
                 log.exception('tl_inspection_export')
@@ -929,7 +925,7 @@ class RealApp(TurNalogApp):
             with HistoryDB() as db:
                 final_stats = db.get_travelline_archive_stats(
                     code, property_id, qs, qe)
-            return (rows, rep, details, data_path, rooms_path, inspection_path,
+            return (rows, rep, details, data_path, inspection_path,
                     final_stats, inventory_warning)
 
         def format_bytes(value):
@@ -1022,9 +1018,12 @@ class RealApp(TurNalogApp):
                     f'Не удалось подготовить выгрузку:\n{err}{extra}',
                     parent=self)
                 return
-            (rows, rep, details, data_path, rooms_path, inspection_path,
+            (rows, rep, details, data_path, inspection_path,
              final_stats, inventory_warning) = result
-            pv.set_tl_files(data_path, rooms_path, inspection_path)
+            pv.set_tl_data(
+                rows, data_path, inspection_path,
+                quarter=quarter, year=year,
+                period_start=qs, period_end_exclusive=qe)
             self.set_status(
                 f'TravelLine: {rep["rows"]} строк за {quarter}/{year}, '
                 f'{period_label} · периодных броней '
@@ -1050,45 +1049,14 @@ class RealApp(TurNalogApp):
             if final_stats.get('period_fetched_at'):
                 lines.append(
                     f'Копия периода обновлена: {final_stats["period_fetched_at"]}.')
+            lines.append(
+                'Физические номера комнат и корпус берутся из ручного файла '
+                '«Номера»; API roomId/номерной фонд сохраняются только для '
+                'диагностики и не подставляются в налоговый отчёт.')
             if inventory_warning:
-                lines.append(f'⚠ Номерной фонд не обновлён: {inventory_warning}')
-
-            room_stats = rep.get('room_assignments')
-            if code == 'tch' and room_stats is not None:
                 lines.append(
-                    f'Номерной фонд API: {room_stats["inventory_rooms"]}; '
-                    f'проживаний с номером: {room_stats["assigned"]}; '
-                    f'без назначенного/сопоставленного номера: '
-                    f'{room_stats["unassigned"]}.')
-                lines.append(
-                    f'Поля roomId/room заполнены: '
-                    f'{room_stats.get("room_id_present", "—")}; пустые: '
-                    f'{room_stats.get("room_id_missing", "—")}; ID не найдены '
-                    f'в фонде: {room_stats.get("room_id_not_in_inventory", "—")}; '
-                    f'у комнат без номера: '
-                    f'{room_stats.get("inventory_no_display", "—")}.' )
-                lines.append(
-                    f'Сопоставлено по ID: '
-                    f'{room_stats.get("assigned_by_room_id", 0)}; '
-                    f'по подписи комнаты: '
-                    f'{room_stats.get("assigned_by_display_name", 0)}.')
-                if room_stats['inventory_rooms'] == 0:
-                    lines.append(
-                        '⚠ TravelLine не вернул комнаты из PMS API. Проверьте '
-                        'право на чтение номерного фонда (PMS API/PropertyRoom).')
-                elif room_stats['unassigned']:
-                    lines.append(
-                        'Проживания без найденного номера оставлены пустыми; '
-                        'ID API не подставляется как номер.')
-                if room_stats.get('assigned') == 0 and room_stats['unassigned']:
-                    lines.append(
-                        '⚠ Ни одно проживание не сопоставлено. В «Просмотр '
-                        'выгрузки» проверьте листы «Проживания API» и '
-                        '«Номерной фонд API».')
-                samples = room_stats.get('unknown_room_id_samples') or []
-                if samples:
-                    lines.append('Примеры ID без совпадения: '
-                                 + ', '.join(map(str, samples[:8])))
+                    f'Номерной фонд API для диагностики не обновлён: '
+                    f'{inventory_warning}. Это не мешает расчёту.')
 
             discount_audit = rep.get('discount_audit') or {}
             discount_stays = discount_audit.get('stays_with_discount', 0)
@@ -1146,7 +1114,7 @@ class RealApp(TurNalogApp):
                              '(номера в логе) — проверьте!')
                 for mismatch in rep['mismatch'][:20]:
                     log.warning('TL mismatch %s', mismatch)
-            lines.append('Файлы подставлены — нажмите «Обработать и сохранить».')
+            lines.append('Данные API готовы — нажмите «Обработать и сохранить».')
             if inspection_path:
                 lines.append('Просмотр данных выбранного периода/диагностики доступен '
                              'кнопкой «Просмотр данных API» под кнопкой TravelLine.')
@@ -1155,32 +1123,32 @@ class RealApp(TurNalogApp):
                              'записаны в turnalog.log.')
             messagebox.showinfo('TravelLine', '\n'.join(lines), parent=self)
 
-            # The API export may have valid room IDs missing from its local
-            # inventory. Offer the standard TravelLine arrivals report as a
-            # second source; core.py merges it only into blank room/corpus cells.
-            needs_room_fallback = (
-                code == 'tch' and rep.get('rows', 0) > 0
-                and (room_stats is None or room_stats.get('unassigned', 0) > 0))
-            if needs_room_fallback and messagebox.askyesno(
-                    'Дополнить номера из TravelLine',
-                    'Выгрузка API оставила часть проживаний без номера комнаты. '
-                    'Если у вас есть готовый TravelLine «ArrivalsReport» / '
-                    '«Отчёт о заездах» с колонками № брони, заезд, выезд и № комнаты, '
-                    'выберите его сейчас. Номера будут сопоставлены по брони и датам, '
-                    'а для нескольких комнат одной брони — дополнительно по ФИО.\n\n'
-                    'Пропустить этот шаг можно кнопкой «Нет».',
+            # Physical room numbers are intentionally file-based; API room
+            # IDs are never copied into the tax report as physical numbers.
+            needs_room_file = (
+                code in ('tch', 'dna') and rep.get('rows', 0) > 0
+                and not pv.drop_rooms.path)
+            if needs_room_file and messagebox.askyesno(
+                    'Номера — расселение',
+                    'Физические номера комнат и корпус берутся только из файла '
+                    'расселения. Выберите TravelLine ArrivalsReport / «Отчёт о '
+                    'заездах» с номером брони, датами и номером комнаты. '
+                    'Совпадение проверяется по брони и датам; при нескольких '
+                    'комнатах одной брони — дополнительно по ФИО.\n\n'
+                    'Если файла сейчас нет, нажмите «Нет»: расчёт по API всё '
+                    'равно можно выполнить, но номера останутся пустыми.',
                     parent=self):
                 arrivals_path = filedialog.askopenfilename(
                     parent=self,
-                    title='Выберите TravelLine ArrivalsReport / Отчёт о заездах',
+                    title='Выберите файл «Номера — расселение»',
                     filetypes=[('Excel', '*.xlsx *.xls'), ('Все файлы', '*.*')],
                 )
                 if arrivals_path:
                     pv.drop_rooms.set_path(arrivals_path)
+                    pv._sync_run()
                     self.set_status(
-                        f'TravelLine: номера будут дополнены из '
-                        f'{os.path.basename(arrivals_path)}')
-                    self.toast('Дополнительный файл номеров выбран')
+                        f'Файл номеров выбран: {os.path.basename(arrivals_path)}')
+                    self.toast('Файл расселения выбран')
 
         def runner():
             try:
@@ -1210,6 +1178,14 @@ class RealApp(TurNalogApp):
         pid = self.current_hotel
         code = ID2CODE[pid]
         slot = 'data' if kind == 'data' else 'rooms'
+        if slot == 'data' and code in ('tch', 'dna'):
+            messagebox.showinfo(
+                'Колонки',
+                'Бронирования и расчётные данные для этого объекта берутся из '
+                'TravelLine API. Файловое сопоставление данных отключено; '
+                'файл используется только для номеров комнат/корпуса.',
+                parent=self)
+            return
         if not needs_mapping(code, slot):
             messagebox.showinfo("Колонки",
                                 "У этого отеля структура отчёта фиксированная.", parent=self)
@@ -1312,24 +1288,49 @@ class RealApp(TurNalogApp):
 
     # ---------- обработка ----------
     def hook_process(self, hotel_id, data_path, rooms_path, quarter, year,
-                     check_dups, dest_path):
+                     check_dups, dest_path, api_rows=None,
+                     api_export_path=None, api_period=None):
         code = ID2CODE[hotel_id]
         hname = theme.HOTELS[hotel_id]['name']
         q = f"{year}-{ROMAN[quarter]}"
+        api_mode = code in ('tch', 'dna')
         tax = self.cfg.get('tax', {}).get(code)
         agents = migrate_agents(self.cfg)
+
+        if api_mode:
+            if not api_rows:
+                messagebox.showwarning(
+                    'TravelLine',
+                    'Для Чайковского и Доны исходные брони берутся из TravelLine '
+                    'API. Сначала загрузите нужный период кнопкой «↓ TravelLine».',
+                    parent=self)
+                return
+            if api_period and (
+                    str(api_period.get('quarter')) != str(quarter)
+                    or str(api_period.get('year')) != str(year)):
+                messagebox.showerror(
+                    'TravelLine',
+                    'Загруженные данные относятся к другому кварталу или году. '
+                    'Повторно выберите период через «↓ TravelLine».',
+                    parent=self)
+                return
+            data_path = api_export_path or data_path
+            if not data_path:
+                messagebox.showerror(
+                    'TravelLine',
+                    'Не найден локальный файл-представление загруженных API-данных. '
+                    'Повторно нажмите «↓ TravelLine».', parent=self)
+                return
         try:
             maps = {}
-            for slot, path in (('data', data_path), ('rooms', rooms_path)):
-                if not path:
-                    continue
-                if not needs_mapping(code, slot):
-                    continue  # фиксированная структура (Усадьба)
-                if is_tl_export(path):
-                    tlm = TL_DATA_MAP if slot == 'data' else TL_ROOMS_MAP
-                    maps[slot] = (dict(tlm),
-                                  list(TL_EXTRA) if slot == 'data' else [])
-                    continue
+            if api_mode:
+                maps['data'] = (dict(TL_DATA_MAP), list(TL_EXTRA))
+                slots = [('rooms', rooms_path)]
+            else:
+                slots = [('data', data_path), ('rooms', rooms_path)]
+            for slot, path in slots:
+                if not path or not needs_mapping(code, slot):
+                    continue  # файл комнат сопоставляется отдельно; Усадьба фиксирована
                 headers = read_headers(path)
                 saved = self.cfg.get(f"{code}_{slot}", {})
                 schema = SCHEMAS[(code, slot)]
@@ -1338,9 +1339,6 @@ class RealApp(TurNalogApp):
                     saved_mapping = mapping_with_guessed_defaults(
                         saved_mapping, headers, schema)
                 if mapping_valid(saved_mapping, headers, schema):
-                    if slot != 'rooms':
-                        saved_mapping = complete_mapping(
-                            saved_mapping, headers, schema)
                     maps[slot] = (saved_mapping, saved.get('extra', []))
                 else:
                     self.current_hotel = hotel_id
@@ -1349,11 +1347,10 @@ class RealApp(TurNalogApp):
                     if not st.get('mapping'):
                         return
                     maps[slot] = (st['mapping'], st.get('extra', []))
-            if code in ('tch', 'dna'):
-                dfc = read_table(data_path)
-                scol = maps['data'][0].get('source')
-                sources = list(dfc[scol].fillna('').astype(str)) \
-                    if scol and scol in dfc.columns else []
+            if api_mode:
+                source_column = TL_DATA_MAP['source']
+                sources = [str(row.get(source_column) or '')
+                           for row in api_rows if isinstance(row, dict)]
             else:
                 sources = usadba_sources(data_path)
             res = self._resolve_unrecognized(code, agents, sources)
@@ -1388,12 +1385,16 @@ class RealApp(TurNalogApp):
                         data_path, rooms_path, dest_path,
                         maps['data'][0], maps.get('rooms', (None, None))[0],
                         extra_data=maps['data'][1], dup_checker=checker, tax=tax,
-                        agents=agents, source_map=source_map)
+                        agents=agents, source_map=source_map,
+                        data_rows=api_rows if api_mode else None)
                 elif code == 'dna':
                     summary, bookings = process_dona(
                         data_path, dest_path, maps['data'][0],
                         extra_data=maps['data'][1], dup_checker=checker, tax=tax,
-                        agents=agents, source_map=source_map)
+                        agents=agents, source_map=source_map,
+                        data_rows=api_rows if api_mode else None,
+                        rooms_path=rooms_path if api_mode else None,
+                        map_rooms=maps.get('rooms', (None, None))[0])
                 else:
                     summary, bookings = process_usadba(
                         data_path, dest_path, dup_checker=checker, tax=tax,
@@ -1427,6 +1428,15 @@ class RealApp(TurNalogApp):
                     msg += "\n".join(f"• {k}: {v}" for k, v in summary.items() if v)
                 if rep:
                     msg += ("\n\n" if total > 0 else "") + "\n".join(f"• {n}" for n in rep)
+                if api_mode and code == 'tch' and bookings:
+                    room_missing = summary.get(
+                        'Отсутствует № комнаты (КРАСНЫЙ)', 0)
+                    if room_missing == len(bookings):
+                        msg += (
+                            '\n\n⚠ Ни одна комната не сопоставилась с API-бронями. '
+                            'Проверьте, что выбран правильный файл расселения: '
+                            'номер брони и даты должны относиться к тому же набору '
+                            'броней, что и API.')
                 messagebox.showwarning("Готово (есть замечания)", msg, parent=self)
             else:
                 self.toast("Файл сохранён без замечаний")
@@ -1453,7 +1463,7 @@ class RealApp(TurNalogApp):
 
 
 def main():
-    # Use the same selected SQLite file after restart (including the TL cache).
+    # Use the same selected SQLite file after restart (including TravelLine period snapshots).
     startup_cfg = load_config()
     set_db_path(startup_cfg.get('db_path'))
     with HistoryDB() as db:

@@ -8,7 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core import (complete_mapping, guess_mapping, mapping_valid,
                   mapping_with_guessed_defaults, read_table)
 from schemas import DNA_DATA_SCHEMA, TCH_DATA_SCHEMA, TCH_ROOMS_SCHEMA
-from tl_client import (TL_DATA_MAP, TL_EXTRA, TL_ROOMS_MAP,
+from tl_client import (TL_DATA_COLUMNS, TL_DATA_MAP, TL_DIAGNOSTIC_FIELDS,
+                       TL_EXTRA, COL_TOTAL, COL_ROOM, COL_CORPUS,
                        COL_TL_DISCOUNT, COL_TL_DISCOUNT_PERCENT,
                        COL_TL_DISCOUNT_DATES, COL_TL_DAILY_SUM,
                        COL_TL_DAILY_CHECK, COL_TL_DISCOUNT_CAMPAIGN,
@@ -17,8 +18,8 @@ from tl_client import (TL_DATA_MAP, TL_EXTRA, TL_ROOMS_MAP,
                        COL_TL_PERIOD_PRICE, COL_TL_PERIOD_STATUS,
                        ROOM_LABEL_TEXT_PREFIX, inclusive_period_bounds,
                        accommodation_room_map, bookings_to_rows, channel_label,
-                       is_tl_export, write_api_inspection_workbook,
-                       write_data_workbook, write_rooms_workbook)
+                       tl_data_export_path, write_api_inspection_workbook,
+                       write_data_workbook)
 
 
 def _service(value):
@@ -111,20 +112,31 @@ def test_discount_night_is_inferred_only_from_unique_daily_rate_match(tmp_path):
     import openpyxl
 
     path = str(tmp_path / 'inspection.xlsx')
-    write_api_inspection_workbook(rows, report, path, details=[booking])
+    write_api_inspection_workbook(
+        rows, report, path, details=[booking],
+        details_source='Свежий ответ TravelLine API')
     workbook = openpyxl.load_workbook(path, data_only=True)
     data = workbook['Данные']
-    assert data['Q1'].value == COL_TL_DISCOUNT
-    assert data['Q2'].value == 551.80
-    assert data['S2'].value == '2026-08-22'
-    assert data['T2'].value == 88448.20
-    assert data['V2'].value == 'Скидка первая ночь'
-    assert data['W2'].value == 551.80
-    assert data['Z1'].value == COL_TL_TAX_BASE
-    assert data['Z2'].value == 89000.0
+    data_headers = [cell.value for cell in data[1]]
+    assert data_headers == TL_DATA_COLUMNS
+    assert COL_TL_DISCOUNT not in data_headers
+    assert COL_TOTAL not in data_headers
+    assert COL_ROOM not in data_headers and COL_CORPUS not in data_headers
+    assert all(field not in data_headers for field in TL_DIAGNOSTIC_FIELDS)
+    for column, expected in {
+        COL_TL_DISCOUNT_CAMPAIGN: 'Скидка первая ночь',
+        COL_TL_DISCOUNT_ADDED: 551.80,
+        COL_TL_DISCOUNT_RETAINED: 0.0,
+        COL_TL_TAX_BASE: 89000.0,
+    }.items():
+        index = data_headers.index(column) + 1
+        assert data.cell(2, index).value == expected
     summary = workbook['Сводка']
     summary_values = {summary.cell(row, 1).value: summary.cell(row, 2).value
                       for row in range(1, summary.max_row + 1)}
+    assert summary_values['Источник полного ответа API'] == (
+        'Свежий ответ TravelLine API')
+    assert summary_values['Брони в полном ответе выбранного периода'] == 1
     discount_row = next(row for row in range(1, summary.max_row + 1)
                         if summary.cell(row, 1).value == 'Общая скидка TravelLine, ₽')
     assert summary_values['Общая скидка TravelLine, ₽'] == 551.80
@@ -154,27 +166,23 @@ def test_imported_discount_reaches_tax_base_without_agent_commission(tmp_path):
     }
     rows, _ = bookings_to_rows(
         [_book(stays=[stay], total=88448.20)], QS, QE)
-    data_path = str(tmp_path / 'TL_tch_2026III_data.xlsx')
-    rooms_path = str(tmp_path / 'TL_tch_2026III_rooms.xlsx')
     output_path = str(tmp_path / 'report.xlsx')
-    write_data_workbook(rows, data_path)
-    write_rooms_workbook(rows, rooms_path)
 
     core.process_tchaikovsky(
-        data_path, rooms_path, output_path, TL_DATA_MAP, TL_ROOMS_MAP,
+        None, None, output_path, TL_DATA_MAP,
         extra_data=TL_EXTRA,
         source_map={'TravelLine YAX': (18, 'Яндекс.Путешествия')},
-        tax={'include_extras_in_tax': False})
+        tax={'include_extras_in_tax': False}, data_rows=rows)
     report = openpyxl.load_workbook(output_path, data_only=False)['1&2']
     headers = [cell.value for cell in report[1]]
     tax_base_col = get_column_letter(headers.index(COL_TL_TAX_BASE) + 1)
-    actual_total_col = get_column_letter(headers.index('Итог брони') + 1)
+    assert COL_TOTAL not in headers
+    assert COL_TL_DISCOUNT not in headers
     assert report['D2'].value == 88448.20
     assert report['E2'].value == 18
     assert report['G2'].value == '=ROUND(D2/(100-E2)*100,2)'
     assert report['I2'].value == (
         f'=ROUND(IF(ISNUMBER({tax_base_col}2),{tax_base_col}2,G2),2)')
-    assert report[f'{actual_total_col}2'].value == 88448.20
     assert report[f'{tax_base_col}2'].value == 89000.0
 
 
@@ -374,29 +382,32 @@ def test_group_booking_three_rooms_uses_each_room_stay_for_tax(tmp_path):
         QS, QE, accommodation_inventory=inventory)
 
     assert len(rows) == 3 and report['rows'] == 3
-    assert [row['№ комнаты'] for row in rows] == [23, 26, 36]
+    assert [row[COL_ROOM] for row in rows] == [23, 26, 36]
     assert [row['Стоимость'] for row in rows] == [60876.0, 61176.0, 60876.0]
     assert [row[COL_TL_PERIOD_PRICE] for row in rows] == [
         60876.0, 61176.0, 60876.0]
     assert [row[COL_TL_TAX_BASE] for row in rows] == [76095.0, 76395.0, 76095.0]
-    assert [row['Итог брони'] for row in rows] == [group_total] * 3
+    assert [row[COL_TOTAL] for row in rows] == [group_total] * 3
     assert [row['Ночей'] for row in rows] == [6, 6, 6]
 
-    data_path = str(tmp_path / 'TL_tch_2026III_data.xlsx')
-    rooms_path = str(tmp_path / 'TL_tch_2026III_rooms.xlsx')
-    output_path = str(tmp_path / 'group-report.xlsx')
-    write_data_workbook(rows, data_path)
-    write_rooms_workbook(rows, rooms_path)
     import core
-    core.process_tchaikovsky(
-        data_path, rooms_path, output_path, TL_DATA_MAP,
-        {'fio': 'ФИО', 'room': '№ комнаты', 'corpus': 'Корпус',
-         'bron': '№ брони'},
-        extra_data=TL_EXTRA, source_map={'TravelLine YAX': (0, '')})
     import openpyxl
-    report_sheet = openpyxl.load_workbook(output_path, data_only=False)['1']
-    assert report_sheet.max_row == 5  # заголовок, три номера и строка итога
-    assert [report_sheet.cell(row, 19).value for row in (2, 3, 4)] == [23, 26, 36]
+    from openpyxl.utils import get_column_letter
+    output_path = str(tmp_path / 'group-report.xlsx')
+    core.process_tchaikovsky(
+        None, None, output_path, TL_DATA_MAP, extra_data=TL_EXTRA,
+        source_map={'TravelLine YAX': (0, '')}, data_rows=rows)
+    report_sheet = openpyxl.load_workbook(output_path, data_only=False)['1&2']
+    assert report_sheet.max_row == 5  # заголовок, три проживания и итого
+    headers = [cell.value for cell in report_sheet[1]]
+    tax_base_col = get_column_letter(headers.index(COL_TL_TAX_BASE) + 1)
+    assert [report_sheet.cell(row, 4).value for row in (2, 3, 4)] == [
+        60876.0, 61176.0, 60876.0]
+    assert [report_sheet.cell(row, 19).value for row in (2, 3, 4)] == [
+        None, None, None]
+    assert all('Итог брони' != header for header in headers)
+    assert [report_sheet[f'{tax_base_col}{row}'].value
+            for row in (2, 3, 4)] == [76095.0, 76395.0, 76095.0]
     assert all('IF(ISNUMBER(' in report_sheet.cell(row, 9).value
                for row in (2, 3, 4))
 
@@ -696,18 +707,20 @@ def test_room_diagnostic_workbook_shows_api_ids_and_match_reasons(tmp_path):
         'ID не найден в инвентаре']
     assert values[2][room_id_col - 1] == 'room-new'
     assert wb['Номерной фонд API']['F2'].value == 'room-72'
-    assert wb['Данные']['N2'].value == 72
+    data_headers = [cell.value for cell in wb['Данные'][1]]
+    assert COL_ROOM not in data_headers and COL_CORPUS not in data_headers
 
 
-def test_tl_room_workbooks_drive_corpus_and_do_not_guess_unassigned_stay(tmp_path):
+def test_api_report_uses_manual_rooms_not_api_inventory(tmp_path):
     import openpyxl
     import core
+    from datetime import datetime
 
     first = _stay(guests=(('Иван', 'Петров'),))
     first.update({'roomId': 'room-72', 'pmsRoomStayId': 'stay-1'})
     second = _stay(guests=(('Ольга', 'Сидорова'),))
     second.update({'roomId': 'room-15', 'pmsRoomStayId': 'stay-2'})
-    no_room = _stay(guests=(('Иван', 'Петров'),))
+    no_room = _stay(guests=(('Павел', 'Соколов'),))
     no_room.update({'roomId': None, 'pmsRoomStayId': 'stay-3'})
     details = [
         _book(number='assigned-1', stays=[first]),
@@ -723,25 +736,104 @@ def test_tl_room_workbooks_drive_corpus_and_do_not_guess_unassigned_stay(tmp_pat
         ]}]},
     ]}}
     rows, _ = bookings_to_rows(details, QS, QE, inventory)
-    data_path = str(tmp_path / 'TL_tch_2026III_data.xlsx')
-    rooms_path = str(tmp_path / 'TL_tch_2026III_rooms.xlsx')
-    output_path = str(tmp_path / 'report.xlsx')
-    write_data_workbook(rows, data_path)
-    write_rooms_workbook(rows, rooms_path)
+    assert [row[COL_ROOM] for row in rows] == [72, 15, None]
 
-    core.process_tchaikovsky(
-        data_path, rooms_path, output_path, TL_DATA_MAP, TL_ROOMS_MAP,
-        extra_data=TL_EXTRA, source_map={'TravelLine YAX': (0, '')})
-    wb = openpyxl.load_workbook(output_path, data_only=False)
-    corpus_1 = wb['1']
-    corpus_2 = wb['2']
-    no_corpus = wb['нет корпуса']
-    assert corpus_1['A2'].value == 'assigned-1'
-    assert corpus_1['S2'].value == 72 and corpus_1['T2'].value == 1
-    assert corpus_2['A2'].value == 'assigned-2'
-    assert corpus_2['S2'].value == 15 and corpus_2['T2'].value == 2
-    assert no_corpus['A2'].value == 'unassigned'
-    assert no_corpus['S2'].value is None and no_corpus['T2'].value is None
+    rooms_path = str(tmp_path / 'manual_rooms.xlsx')
+    output_path = str(tmp_path / 'report.xlsx')
+    manual_rooms = openpyxl.Workbook()
+    sheet = manual_rooms.active
+    sheet.append(['№ брони', 'ФИО', 'Заезд', 'Выезд', '№ комнаты', 'Корпус'])
+    sheet.append(['assigned-1', 'Иван Петров', datetime(2026, 7, 10, 14),
+                  datetime(2026, 7, 12, 12), 91, 1])
+    sheet.append(['assigned-2', 'Ольга Сидорова', datetime(2026, 7, 10, 14),
+                  datetime(2026, 7, 12, 12), 82, 2])
+    manual_rooms.save(rooms_path)
+    room_mapping = {
+        'fio': 'ФИО', 'room': '№ комнаты', 'corpus': 'Корпус',
+        'bron': '№ брони', 'checkin': 'Заезд', 'checkout': 'Выезд',
+    }
+
+    summary, _ = core.process_tchaikovsky(
+        None, rooms_path, output_path, TL_DATA_MAP, room_mapping,
+        extra_data=TL_EXTRA, source_map={'TravelLine YAX': (0, '')},
+        data_rows=rows)
+    wb = openpyxl.load_workbook(output_path, data_only=True)
+    report = wb['1&2']
+    room_by_booking = {
+        report.cell(row, 1).value: report.cell(row, 19).value
+        for row in range(2, report.max_row)
+    }
+    corpus_by_booking = {
+        report.cell(row, 1).value: report.cell(row, 20).value
+        for row in range(2, report.max_row)
+    }
+    assert room_by_booking == {'assigned-1': 91, 'assigned-2': 82,
+                               'unassigned': None}
+    assert corpus_by_booking == {'assigned-1': 1, 'assigned-2': 2,
+                                 'unassigned': None}
+    assert summary['Отсутствует № комнаты (КРАСНЫЙ)'] == 1
+
+
+
+def test_dona_api_rows_use_manual_room_file_and_curated_discount_fields(tmp_path):
+    import openpyxl
+    import core
+    from datetime import datetime
+    from openpyxl.utils import get_column_letter
+
+    stay = _stay(arr='2026-08-22T14:00', dep='2026-08-27T12:00',
+                 room=88448.20)
+    stay['dailyRates'] = [
+        {'date': '2026-08-22', 'priceBeforeTax': 17248.20},
+        {'date': '2026-08-23', 'priceBeforeTax': 17800.00},
+        {'date': '2026-08-24', 'priceBeforeTax': 17800.00},
+        {'date': '2026-08-25', 'priceBeforeTax': 17800.00},
+        {'date': '2026-08-26', 'priceBeforeTax': 17800.00},
+    ]
+    stay['total'] = {
+        'priceBeforeTax': 88448.20,
+        'priceAfterTax': 88448.20,
+        'discounts': [{'amount': 551.80, 'percent': 3.1,
+                       'discountType': 'Percentage',
+                       'name': 'Скидка первая ночь'}],
+    }
+    booking = _book(number='dona-api-91', stays=[stay], total=88448.20)
+    rows, _ = bookings_to_rows([booking], QS, QE)
+    room_path = str(tmp_path / 'dona_manual_rooms.xlsx')
+    output_path = str(tmp_path / 'dona_api_report.xlsx')
+
+    room_file = openpyxl.Workbook()
+    sheet = room_file.active
+    sheet.append(['№ брони', 'ФИО', 'Заезд', 'Выезд', '№ комнаты', 'Корпус'])
+    sheet.append(['dona-api-91', 'Иван Петров', datetime(2026, 8, 22, 14),
+                  datetime(2026, 8, 27, 12), 88, 2])
+    room_file.save(room_path)
+
+    summary, _ = core.process_dona(
+        None, output_path, TL_DATA_MAP, extra_data=TL_EXTRA,
+        source_map={'TravelLine YAX': (18, 'Яндекс.Путешествия')},
+        tax={'include_extras_in_tax': False}, data_rows=rows,
+        rooms_path=room_path,
+        map_rooms={'fio': 'ФИО', 'room': '№ комнаты', 'corpus': 'Корпус',
+                   'bron': '№ брони', 'checkin': 'Заезд', 'checkout': 'Выезд'})
+
+    report = openpyxl.load_workbook(output_path, data_only=False)['Дона']
+    headers = [cell.value for cell in report[1]]
+    tax_base_col = get_column_letter(headers.index(COL_TL_TAX_BASE) + 1)
+    assert report['T2'].value == 88 and report['U2'].value == 2
+    assert report['D2'].value == 88448.20
+    assert report['E2'].value == 18
+    assert report['I2'].value == (
+        f'=ROUND(IF(ISNUMBER({tax_base_col}2),{tax_base_col}2,G2),2)')
+    assert report[f'{tax_base_col}2'].value == 89000.0
+    assert COL_TOTAL not in headers and COL_TL_DISCOUNT not in headers
+    assert COL_TL_DISCOUNT_CAMPAIGN in headers
+    assert COL_TL_DISCOUNT_ADDED in headers
+    assert COL_TL_DISCOUNT_RETAINED in headers
+    assert COL_TL_DISCOUNT_RULE in headers
+    assert COL_TL_PERIOD_PRICE in headers
+    assert COL_TL_PERIOD_STATUS in headers
+    assert summary['Отсутствует № комнаты (КРАСНЫЙ)'] == 0
 
 
 def test_manual_room_file_matches_same_booking_by_exact_stay_dates(tmp_path):
@@ -1109,7 +1201,7 @@ def test_manual_same_booking_and_stay_dates_remain_ambiguous(tmp_path):
     assert summary['Отсутствует № комнаты (КРАСНЫЙ)'] == 2
 
 
-def test_rooms_workbook_keeps_room_when_api_stay_has_no_guest_name(tmp_path):
+def test_api_room_inventory_values_are_not_in_compact_financial_export(tmp_path):
     stay = _stay(guests=())
     stay.update({'roomId': 'room-44', 'pmsRoomStayId': 'stay-44'})
     inventory = {'accommodationInventory': {'buildings': [{
@@ -1118,39 +1210,49 @@ def test_rooms_workbook_keeps_room_when_api_stay_has_no_guest_name(tmp_path):
         ]}],
     }]}}
     rows, _ = bookings_to_rows([_book(stays=[stay])], QS, QE, inventory)
-    rooms_path = str(tmp_path / 'TL_tch_2026III_rooms.xlsx')
-    write_rooms_workbook(rows, rooms_path)
-
-    rooms = read_table(rooms_path)
-    assert len(rooms) == 1
-    assert rooms['ФИО'].isna().all()
-    assert rooms.iloc[0]['№ комнаты'] == 44
-    assert rooms.iloc[0]['Корпус'] == 1
+    assert rows[0][COL_ROOM] == 44  # diagnostic normalization only
+    path = str(tmp_path / 'api-data.xlsx')
+    write_data_workbook(rows, path)
+    data = read_table(path)
+    assert COL_ROOM not in data.columns
+    assert COL_CORPUS not in data.columns
 
 
-def test_string_room_label_survives_excel_and_report_roundtrip(tmp_path):
+def test_string_room_label_survives_manual_room_assignment(tmp_path):
     import openpyxl
     import core
+    from datetime import datetime
 
     stay = _stay(guests=(('Иван', 'Петров'),))
     stay.update({'roomId': 'room-zero', 'pmsRoomStayId': 'stay-zero'})
     inventory = {'accommodationInventory': {'buildings': [{
-        'name': 'Корпус 1', 'floors': [{'rooms': [
-            {'id': 'room-zero', 'displayName': '001'},
+        'name': 'Корпус API', 'floors': [{'rooms': [
+            {'id': 'room-zero', 'displayName': 'API-001'},
         ]}],
     }]}}
-    rows, _ = bookings_to_rows([_book(stays=[stay])], QS, QE, inventory)
-    data_path = str(tmp_path / 'TL_tch_2026III_data.xlsx')
-    rooms_path = str(tmp_path / 'TL_tch_2026III_rooms.xlsx')
-    output_path = str(tmp_path / 'report.xlsx')
-    write_data_workbook(rows, data_path)
-    write_rooms_workbook(rows, rooms_path)
+    booking = _book(number='stay-zero-booking', stays=[stay])
+    rows, _ = bookings_to_rows([booking], QS, QE, inventory)
+    assert rows[0][COL_ROOM] == 'API-001'
 
+    rooms_path = str(tmp_path / 'manual_rooms.xlsx')
+    output_path = str(tmp_path / 'report.xlsx')
+    manual = openpyxl.Workbook()
+    sheet = manual.active
+    sheet.append(['№ брони', 'ФИО', 'Заезд', 'Выезд', '№ комнаты', 'Корпус'])
+    sheet.append(['stay-zero-booking', 'Иван Петров', datetime(2026, 7, 10, 14),
+                  datetime(2026, 7, 12, 12), '001', 1])
+    manual.save(rooms_path)
+
+    data_path = str(tmp_path / 'TL_tch_2026III_data.xlsx')
+    write_data_workbook(rows, data_path)
     data = read_table(data_path)
-    assert data.iloc[0]['№ комнаты'] == ROOM_LABEL_TEXT_PREFIX + '001'
+    assert COL_ROOM not in data.columns and COL_CORPUS not in data.columns
     core.process_tchaikovsky(
-        data_path, rooms_path, output_path, TL_DATA_MAP, TL_ROOMS_MAP,
-        extra_data=TL_EXTRA, source_map={'TravelLine YAX': (0, '')})
+        None, rooms_path, output_path, TL_DATA_MAP,
+        {'fio': 'ФИО', 'room': '№ комнаты', 'corpus': 'Корпус',
+         'bron': '№ брони', 'checkin': 'Заезд', 'checkout': 'Выезд'},
+        extra_data=TL_EXTRA, source_map={'TravelLine YAX': (0, '')},
+        data_rows=rows)
     report = openpyxl.load_workbook(output_path, data_only=False)['1']
     assert report['S2'].value == '001'
     assert report['T2'].value == 1
@@ -1158,48 +1260,28 @@ def test_string_room_label_survives_excel_and_report_roundtrip(tmp_path):
 
 def test_workbooks_roundtrip_and_mapping(tmp_path):
     rows, _ = bookings_to_rows([_book()], QS, QE)
-    dp = str(tmp_path / 'TL_tch_2026III_data.xlsx')
-    rp = str(tmp_path / 'TL_tch_2026III_rooms.xlsx')
-    write_data_workbook(rows, dp)
-    write_rooms_workbook(rows, rp)
+    data_path = tl_data_export_path(
+        str(tmp_path), 'tch', 2026, 'III')
+    write_data_workbook(rows, data_path)
     import openpyxl
-    data_sheet = openpyxl.load_workbook(dp, data_only=True)['Брони']
-    assert data_sheet['Y1'].value == COL_TL_TAX_BASE
-    assert data_sheet['Y2'].value == 10000.0
-    assert is_tl_export(dp) and is_tl_export(rp)
-    assert not is_tl_export(str(tmp_path / 'other.xlsx'))
-    df = read_table(dp)
-    assert list(df.columns) == ['Гость', 'Стоимость', 'Заезд', 'Выезд',
-                                'Источник', 'Категория номера', '№ брони',
-                                'Ночей', 'Тариф', 'Допуслуги', 'Наименование допуслуг',
-                                'Сумма продления номера', 'Итог брони',
-                                '№ комнаты', 'Корпус',
-                                'Скидка TravelLine, ₽',
-                                'Процент скидки TravelLine',
-                                'Предполагаемые ночи со скидкой TravelLine',
-                                'Сумма dailyRates', 'Сверка dailyRates',
-                                'Название скидки/кампании TravelLine',
-                                'Скидка добавлена к налоговой базе, ₽',
-                                'Скидка сохранена в базе, ₽',
-                                'Правило скидки TravelLine',
-                                'Налоговая база TravelLine, ₽',
-                                'Стоимость проживания за выбранный период TravelLine, ₽',
-                                'Распределение по периоду TravelLine']
+    data_sheet = openpyxl.load_workbook(data_path, data_only=True)['Брони']
+    headers = [cell.value for cell in data_sheet[1]]
+    assert headers == TL_DATA_COLUMNS
+    tax_base_col = headers.index(COL_TL_TAX_BASE) + 1
+    assert data_sheet.cell(2, tax_base_col).value == 10000.0
+    assert data_path.endswith('TL_tch_2026III_data.xlsx')
+
+    df = read_table(data_path)
+    assert list(df.columns) == TL_DATA_COLUMNS
     assert df.iloc[0]['Стоимость'] == 10000.0
     assert df.iloc[0]['Гость'] == 'Иван Петров'
-    headers = [str(c) for c in df.columns]
+    headers = [str(column) for column in df.columns]
     assert mapping_valid(TL_DATA_MAP, headers, TCH_DATA_SCHEMA)
     assert mapping_valid(TL_DATA_MAP, headers, DNA_DATA_SCHEMA)
-    assert all(c in headers for c in TL_EXTRA)
-    dr = read_table(rp)
-    assert list(dr.columns) == ['ФИО', '№ комнаты', 'Корпус',
-                                'Здание TravelLine', '№ брони', 'Заезд', 'Выезд']
-    assert len(dr) == 1
-    assert dr.iloc[0]['ФИО'] == 'Иван Петров'
-    assert dr.iloc[0]['Заезд'].date().isoformat() == '2026-07-10'
-    assert dr.iloc[0]['Выезд'].date().isoformat() == '2026-07-12'
-    assert dr['№ комнаты'].isna().all() and dr['Корпус'].isna().all()
-    assert mapping_valid(TL_ROOMS_MAP, list(dr.columns), TCH_ROOMS_SCHEMA)
+    assert all(column in headers for column in TL_EXTRA)
+    assert not any(column in headers for column in TL_DIAGNOSTIC_FIELDS)
+    assert COL_ROOM not in headers and COL_CORPUS not in headers
+    assert 'room' not in TL_DATA_MAP and 'corpus' not in TL_DATA_MAP
 
 
 def _fake_http_factory(log):
@@ -1207,12 +1289,14 @@ def _fake_http_factory(log):
         log.append(path)
         if path == '/auth/token':
             return 200, {'access_token': 'tok'}
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'n1'},
-                                              {'number': 'n2'}],
-                         'hasMoreData': False}
-        return 200, {'booking': {'number': path.rsplit('/', 1)[-1],
-                                 'status': 'Active'}}
+        if path.endswith('/reservations/search'):
+            numbers = ['n1', 'n2'] if params.get('state') == 'Active' else []
+            return 200, {'reservations': [{'number': number} for number in numbers],
+                         'hasNextPage': False}
+        if '/api/read-reservation/v1/properties/8186/bookings/' in path:
+            return 200, {'booking': {'number': path.rsplit('/', 1)[-1],
+                                     'status': 'Active'}}
+        raise AssertionError(f'unexpected API request: {path}')
     return fake
 
 
@@ -1223,7 +1307,9 @@ def test_fetch_details_progress(monkeypatch):
     calls = []
     monkeypatch.setattr(tl_client, '_http', _fake_http_factory(log))
     monkeypatch.setattr(tl_client.time, 'sleep', lambda s: None)
-    out = tl_client.fetch_details('id', 'sec', '8186', '2024-01-01',
+    out = tl_client.fetch_details('id', 'sec', '8186',
+                                  period_start='2026-07-01',
+                                  period_end_exclusive='2026-10-01',
                                   progress=lambda st, d, t: calls.append((st, d, t)),
                                   cancel_event=threading.Event())
     assert [b['number'] for b in out] == ['n1', 'n2']
@@ -1231,31 +1317,65 @@ def test_fetch_details_progress(monkeypatch):
     assert ('details', 2, 2) in calls
 
 
-def test_fetch_details_full_archive_batches_without_retaining_all_details(monkeypatch):
+def test_fetch_details_batches_only_the_selected_period_without_retaining_all(monkeypatch):
     import tl_client
     monkeypatch.setattr(tl_client, 'get_token', lambda *args: 'tok')
     monkeypatch.setattr(tl_client.time, 'sleep', lambda seconds: None)
-    seen, batches = [], []
+    searches, batches = [], []
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            seen.append(params)
-            return 200, {'bookingSummaries': [{'number': f'n{i}'} for i in range(3)],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            searches.append(dict(params))
+            numbers = ['n0', 'n1', 'n2'] if params['state'] == 'Active' else []
+            return 200, {'reservations': [{'number': number} for number in numbers],
+                         'hasNextPage': False}
         return 200, {'booking': {'number': path.rsplit('/', 1)[-1]}}
 
     monkeypatch.setattr(tl_client, '_http', fake)
     out = tl_client.fetch_details(
-        'id', 'secret', '8186', depth=None, details_callback=batches.append,
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01', details_callback=batches.append,
         retain_details=False, details_batch_size=2)
 
     assert out == []
     assert len(batches) == 2
-    assert [[b['number'] for b in batch] for batch in batches] == [
+    assert [[booking['number'] for booking in batch] for batch in batches] == [
         ['n0', 'n1'], ['n2']]
-    assert 'lastModification' not in seen[0]
-    assert seen[0]['count'] == 1000
+    assert {call['state'] for call in searches} == {'Active', 'Cancelled'}
+    assert all(call['startAffectPeriodDateTime'] == '2026-07-01T00:00'
+               for call in searches)
+    assert all(call['endAffectPeriodDateTime'] == '2026-10-01T00:00'
+               for call in searches)
+    assert all('lastModification' not in call for call in searches)
+    assert all('pageToken' not in call for call in searches)
 
+
+def test_fetch_details_requires_a_selected_period_and_rejects_old_full_history(monkeypatch):
+    import tl_client
+    calls = []
+    monkeypatch.setattr(tl_client, 'get_token', lambda *args: calls.append('token'))
+    monkeypatch.setattr(tl_client, '_http', lambda *args, **kwargs: calls.append('http'))
+
+    try:
+        tl_client.fetch_details('id', 'secret', '8186')
+    except ValueError as exc:
+        assert 'обязательно задайте выбранный период' in str(exc)
+    else:
+        raise AssertionError('a full-history query must not be possible')
+    assert calls == []  # reject before credentials or network are used
+
+    for start, end in (
+            ('2026-07-02', '2026-07-01'),
+            ('2025-01-01', '2026-01-02')):
+        try:
+            tl_client.fetch_details(
+                'id', 'secret', '8186', period_start=start,
+                period_end_exclusive=end)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('invalid or over-365-day range must fail')
+    assert calls == []
 
 def test_fetch_details_uses_summary_number_when_detail_omits_it(monkeypatch):
     import tl_client
@@ -1263,27 +1383,17 @@ def test_fetch_details_uses_summary_number_when_detail_omits_it(monkeypatch):
     monkeypatch.setattr(tl_client.time, 'sleep', lambda seconds: None)
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'TL-17'}],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [{'number': 'TL-17'}],
+                         'hasNextPage': False}
         return 200, {'booking': {'status': 'Active'}}
 
     monkeypatch.setattr(tl_client, '_http', fake)
-    assert tl_client.fetch_details('id', 'secret', '8186', depth=None) == [
-        {'status': 'Active', 'number': 'TL-17'}]
+    assert tl_client.fetch_details(
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01') == [
+            {'status': 'Active', 'number': 'TL-17'}]
 
-
-def test_fetch_details_rejects_missing_continuation_token(monkeypatch):
-    import tl_client
-    monkeypatch.setattr(tl_client, 'get_token', lambda *args: 'tok')
-    monkeypatch.setattr(tl_client, '_http', lambda *args, **kwargs: (
-        200, {'bookingSummaries': [], 'hasMoreData': True}))
-    try:
-        tl_client.fetch_details('id', 'secret', '8186', depth=None)
-    except tl_client.TLApiError as exc:
-        assert 'continueToken' in str(exc)
-    else:
-        raise AssertionError('an incomplete paginated response must not be archived')
 
 
 def test_fetch_details_searches_only_selected_period_via_pms(monkeypatch):
@@ -1389,9 +1499,9 @@ def test_fetch_details_retries_rate_limit_and_honors_retry_after(monkeypatch):
     monkeypatch.setattr(tl_client.time, 'sleep', waits.append)
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'n1'}],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [{'number': 'n1'}],
+                         'hasNextPage': False}
         detail_calls.append(path)
         if len(detail_calls) == 1:
             raise tl_client.TLRateLimitError(
@@ -1400,7 +1510,9 @@ def test_fetch_details_retries_rate_limit_and_honors_retry_after(monkeypatch):
 
     monkeypatch.setattr(tl_client, '_http', fake)
     out = tl_client.fetch_details(
-        'id', 'secret', '8186', progress=lambda *args: progress.append(args))
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01',
+        progress=lambda *args: progress.append(args))
 
     assert out == [{'number': 'n1', 'status': 'Active'}]
     assert len(detail_calls) == 2
@@ -1415,17 +1527,18 @@ def test_fetch_details_exponential_rate_limit_backoff(monkeypatch):
     monkeypatch.setattr(tl_client.time, 'sleep', waits.append)
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'n1'}],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [{'number': 'n1'}],
+                         'hasNextPage': False}
         detail_calls.append(path)
         if len(detail_calls) <= 2:
             raise tl_client.TLRateLimitError('HTTP 429: API rate limit exceeded')
         return 200, {'booking': {'number': 'n1'}}
 
     monkeypatch.setattr(tl_client, '_http', fake)
-    assert tl_client.fetch_details('id', 'secret', '8186') == [
-        {'number': 'n1'}]
+    assert tl_client.fetch_details(
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01') == [{'number': 'n1'}]
     assert waits == [10.0] * 18  # 60 s + 120 s, cancellable in 10 s slices
 
 
@@ -1438,9 +1551,9 @@ def test_fetch_details_rate_limit_wait_can_be_cancelled(monkeypatch):
     monkeypatch.setattr(tl_client.time, 'sleep', lambda seconds: None)
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'n1'}, {'number': 'n2'}],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [{'number': 'n1'}, {'number': 'n2'}],
+                         'hasNextPage': False}
         number = path.rsplit('/', 1)[-1]
         detail_calls.append(number)
         if number == 'n1':
@@ -1455,7 +1568,8 @@ def test_fetch_details_rate_limit_wait_can_be_cancelled(monkeypatch):
     monkeypatch.setattr(tl_client, '_http', fake)
     try:
         tl_client.fetch_details(
-            'id', 'secret', '8186', cancel_event=cancel_event,
+            'id', 'secret', '8186', period_start='2026-07-01',
+            period_end_exclusive='2026-10-01', cancel_event=cancel_event,
             progress=progress, details_callback=batches.append,
             details_batch_size=25)
     except tl_client.TLCancelled:
@@ -1490,7 +1604,7 @@ def test_fetch_details_reuses_cached_period_details_and_checkpoints_batches(monk
     out = tl_client.fetch_details(
         'id', 'secret', '8186', period_start='2026-07-01',
         period_end_exclusive='2026-10-01',
-        cached_details={'n1': {'number': 'n1', 'status': 'Active'}},
+        staged_details={'n1': {'number': 'n1', 'status': 'Active'}},
         details_callback=batches.append, details_batch_size=1)
 
     assert [booking['number'] for booking in out] == ['n1', 'n2']
@@ -1520,13 +1634,14 @@ def test_fetch_details_falls_back_to_paginated_property_rooms(monkeypatch):
                            'floorId': 'floor-1'}],
                 'hasNextPage': False,
             }
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [], 'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [], 'hasNextPage': False}
         raise AssertionError(f'unexpected API request: {path}')
 
     monkeypatch.setattr(tl_client, '_http', fake)
     details, inventory = tl_client.fetch_details(
-        'id', 'secret', '8186', include_room_inventory=True)
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01', include_room_inventory=True)
 
     assert details == []
     assert requested_tokens == [None, 'rooms-page-2']
@@ -1593,8 +1708,8 @@ def test_fetch_details_can_also_request_pms_room_inventory(monkeypatch):
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
         seen.append(path)
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [], 'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [], 'hasNextPage': False}
         if path.endswith('/obtain-accommodation-inventory'):
             return 200, inventory
         if path.endswith('/rooms'):
@@ -1603,14 +1718,16 @@ def test_fetch_details_can_also_request_pms_room_inventory(monkeypatch):
 
     monkeypatch.setattr(tl_client, '_http', fake)
     result = tl_client.fetch_details(
-        'id', 'sec', '8186', include_room_inventory=True,
+        'id', 'sec', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01', include_room_inventory=True,
         progress=lambda stage, done, total: progress.append((stage, done, total)))
 
     assert result == ([], inventory)
     assert seen[0] == (
         '/api/pms/v2/properties/8186/obtain-accommodation-inventory')
     assert seen[1].endswith('/rooms')
-    assert seen[2].endswith('/bookings')
+    assert seen[2].endswith('/reservations/search')
+    assert seen[3].endswith('/reservations/search')
     assert ('inventory', 0, 1) in progress
     assert ('inventory', 1, 1) in progress
 
@@ -1620,14 +1737,16 @@ def test_pms_room_inventory_403_explains_permission_without_secret(monkeypatch):
     monkeypatch.setattr(tl_client, 'get_token', lambda *args: 'tok')
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [], 'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [], 'hasNextPage': False}
         raise tl_client.TLApiError('HTTP 403: forbidden')
 
     monkeypatch.setattr(tl_client, '_http', fake)
     try:
         tl_client.fetch_details(
-            'id', 'do-not-log-secret', '8186', include_room_inventory=True)
+            'id', 'do-not-log-secret', '8186',
+            period_start='2026-07-01', period_end_exclusive='2026-10-01',
+            include_room_inventory=True)
     except tl_client.TLApiError as exc:
         text = str(exc)
         assert 'PMS API/PropertyRoom' in text
@@ -1643,8 +1762,9 @@ def test_cancel_before_start():
     ev = threading.Event()
     ev.set()
     try:
-        tl_client.fetch_details('id', 'sec', '8186',
-                                cancel_event=ev)
+        tl_client.fetch_details(
+            'id', 'sec', '8186', period_start='2026-07-01',
+            period_end_exclusive='2026-10-01', cancel_event=ev)
     except tl_client.TLCancelled:
         pass
     else:
@@ -1659,12 +1779,14 @@ def test_cancel_midway(monkeypatch):
     monkeypatch.setattr(tl_client.time, 'sleep', lambda s: None)
 
     def progress(stage, done, total):
-        if stage == 'details':
+        if stage == 'details' and done == 1:
             ev.set()  # отмена после первой детали
 
     try:
-        tl_client.fetch_details('id', 'sec', '8186', '2024-01-01',
-                                progress=progress, cancel_event=ev)
+        tl_client.fetch_details(
+            'id', 'sec', '8186', period_start='2026-07-01',
+            period_end_exclusive='2026-10-01',
+            progress=progress, cancel_event=ev)
     except tl_client.TLCancelled:
         pass
     else:
@@ -1681,12 +1803,14 @@ def test_list_401_refreshes_token_and_retries(monkeypatch):
         calls.append(token)
         if token == 'expired':
             raise tl_client.TLApiError('HTTP 401: {"message":"Unauthorized"}')
-        return 200, {'bookingSummaries': [], 'hasMoreData': False}
+        return 200, {'reservations': [], 'hasNextPage': False}
 
     monkeypatch.setattr(tl_client, '_http', fake)
-    out = tl_client.fetch_details('id', 'secret', '8186')
+    out = tl_client.fetch_details(
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01')
     assert out == []
-    assert calls == ['expired', 'fresh']
+    assert calls == ['expired', 'fresh', 'fresh']
 
 
 def test_persistent_list_401_reports_stage_and_setup_hint(monkeypatch):
@@ -1699,11 +1823,13 @@ def test_persistent_list_401_reports_stage_and_setup_hint(monkeypatch):
 
     monkeypatch.setattr(tl_client, '_http', fake)
     try:
-        tl_client.fetch_details('id', 'do-not-log-secret', '8186')
+        tl_client.fetch_details(
+            'id', 'do-not-log-secret', '8186', period_start='2026-07-01',
+            period_end_exclusive='2026-10-01')
     except tl_client.TLApiError as exc:
-        assert 'Список броней (страница 1)' in str(exc)
+        assert 'список броней за период (Active, страница 1)' in str(exc)
         assert 'даже после выдачи нового токена' in str(exc)
-        assert 'Read Reservation API' in str(exc)
+        assert 'PMS API/PropertyReservation' in str(exc)
         assert 'do-not-log-secret' not in str(exc)
     else:
         raise AssertionError('persisting HTTP 401 should raise a diagnostic error')
@@ -1717,69 +1843,22 @@ def test_booking_401_refreshes_token_and_retries(monkeypatch):
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
         calls.append((path, token))
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'n1'}],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [{'number': 'n1'}],
+                         'hasNextPage': False}
         if token == 'expired':
             raise tl_client.TLApiError('HTTP 401: {"message":"Unauthorized"}')
         return 200, {'booking': {'number': 'n1', 'status': 'Active'}}
 
     monkeypatch.setattr(tl_client, '_http', fake)
     monkeypatch.setattr(tl_client.time, 'sleep', lambda s: None)
-    out = tl_client.fetch_details('id', 'secret', '8186')
+    out = tl_client.fetch_details(
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01')
     assert out == [{'number': 'n1', 'status': 'Active'}]
     assert [token for path, token in calls if path.endswith('/n1')] == [
         'expired', 'fresh']
 
-
-def test_fetch_details_uses_requested_last_modification_date(monkeypatch):
-    import tl_client
-    monkeypatch.setattr(tl_client, 'get_token', lambda *a: 'tok')
-    seen = []
-
-    def fake(method, path, token=None, params=None, data=None, ctype=None):
-        seen.append((path, params))
-        return 200, {'bookingSummaries': [], 'hasMoreData': False}
-
-    monkeypatch.setattr(tl_client, '_http', fake)
-    out = tl_client.fetch_details('id', 'secret', '8186', '2026-07-01')
-    assert out == []
-    assert seen[0][1]['lastModification'] == '2026-07-01T00:00:00Z'
-
-
-def test_import_cache_roundtrip_preserves_rows_and_report():
-    from datetime import datetime
-    from tl_client import decode_tl_import_cache, encode_tl_import_cache
-
-    rows = [{
-        'Гость': 'Иван Петров', 'Стоимость': 10000.0,
-        'Заезд': datetime(2026, 7, 10, 14, 0),
-        'Выезд': datetime(2026, 7, 12, 12, 0),
-        'Источник': 'TravelLine YAX', '№ брони': 'TL-42',
-        '№ комнаты': 117, 'Корпус': 2,
-    }]
-    report = {'in_quarter': 1, 'rows': 1, 'cancelled': 0,
-              'votes': {'A': 0, 'B': 0, '?': 0}, 'mismatch': []}
-
-    payload = encode_tl_import_cache(rows, report)
-    restored_rows, restored_report = decode_tl_import_cache(payload)
-    assert restored_rows == rows
-    assert isinstance(restored_rows[0]['Заезд'], datetime)
-    assert isinstance(restored_rows[0]['Выезд'], datetime)
-    assert restored_report == report
-
-
-def test_import_cache_key_is_scoped_to_property_period_and_query():
-    from tl_client import tl_import_cache_key
-
-    common = ('tch', '8186', '2026-07-01', '2026-10-01', '2026-07-01')
-    key = tl_import_cache_key(*common)
-    assert key.startswith('tlcache-v7|')
-    assert tl_import_cache_key(*common) == key
-    assert tl_import_cache_key(*common, campaigns_with_discount=['Promo A']) != key
-    assert tl_import_cache_key('tch', '479', *common[2:]) != key
-    assert tl_import_cache_key('tch', '8186', '2026-10-01', '2027-01-01',
-                               '2026-10-01') != key
 
 
 def test_http_converts_read_timeout_to_diagnostic(monkeypatch):
@@ -1826,16 +1905,18 @@ def test_fetch_details_retries_a_transient_timeout(monkeypatch):
     detail_calls = []
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'n1'}],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [{'number': 'n1'}],
+                         'hasNextPage': False}
         detail_calls.append(path)
         if len(detail_calls) == 1:
             raise tl_client.TLNetworkError('Тайм-аут ответа TravelLine (90 с)')
         return 200, {'booking': {'number': 'n1', 'status': 'Active'}}
 
     monkeypatch.setattr(tl_client, '_http', fake)
-    out = tl_client.fetch_details('id', 'secret', '8186')
+    out = tl_client.fetch_details(
+        'id', 'secret', '8186', period_start='2026-07-01',
+        period_end_exclusive='2026-10-01')
     assert out == [{'number': 'n1', 'status': 'Active'}]
     assert len(detail_calls) == 2
 
@@ -1846,14 +1927,16 @@ def test_repeated_timeout_reports_api_stage_without_secret(monkeypatch):
     monkeypatch.setattr(tl_client.time, 'sleep', lambda seconds: None)
 
     def fake(method, path, token=None, params=None, data=None, ctype=None):
-        if path.endswith('/bookings'):
-            return 200, {'bookingSummaries': [{'number': 'n1'}],
-                         'hasMoreData': False}
+        if path.endswith('/reservations/search'):
+            return 200, {'reservations': [{'number': 'n1'}],
+                         'hasNextPage': False}
         raise tl_client.TLNetworkError('Тайм-аут ответа TravelLine (90 с)')
 
     monkeypatch.setattr(tl_client, '_http', fake)
     try:
-        tl_client.fetch_details('id', 'do-not-log-secret', '8186')
+        tl_client.fetch_details(
+            'id', 'do-not-log-secret', '8186', period_start='2026-07-01',
+            period_end_exclusive='2026-10-01')
     except tl_client.TLApiError as exc:
         assert 'Бронь n1' in str(exc)
         assert '2 попыток' in str(exc)

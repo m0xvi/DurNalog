@@ -86,30 +86,6 @@ class HistoryDB:
             role   TEXT NOT NULL,
             hotel  TEXT
         );
-        CREATE TABLE IF NOT EXISTS travelline_cache (
-            cache_key    TEXT PRIMARY KEY,
-            hotel_code   TEXT NOT NULL,
-            property_id  TEXT NOT NULL,
-            period_start TEXT NOT NULL,
-            period_end   TEXT NOT NULL,
-            modified_since TEXT NOT NULL,
-            fetched_at   TEXT NOT NULL,
-            row_count    INTEGER NOT NULL DEFAULT 0,
-            payload_json TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS travelline_archive (
-            hotel_code      TEXT NOT NULL,
-            property_id     TEXT NOT NULL,
-            booking_number  TEXT NOT NULL,
-            arrival_date    TEXT,
-            departure_date  TEXT,
-            modified_at     TEXT,
-            fetched_at      TEXT NOT NULL,
-            payload_blob    BLOB NOT NULL,
-            PRIMARY KEY (hotel_code, property_id, booking_number)
-        );
-        CREATE INDEX IF NOT EXISTS idx_travelline_archive_period
-            ON travelline_archive(hotel_code, property_id, arrival_date, departure_date);
         CREATE TABLE IF NOT EXISTS travelline_archive_snapshots (
             hotel_code          TEXT NOT NULL,
             property_id         TEXT NOT NULL,
@@ -148,17 +124,6 @@ class HistoryDB:
         );
         CREATE INDEX IF NOT EXISTS idx_travelline_period_staging_age
             ON travelline_period_staging(hotel_code, property_id, fetched_at);
-        CREATE TABLE IF NOT EXISTS travelline_archive_state (
-            hotel_code       TEXT NOT NULL,
-            property_id      TEXT NOT NULL,
-            full_sync_complete INTEGER NOT NULL DEFAULT 0,
-            last_sync_at     TEXT,
-            last_full_sync_at TEXT,
-            sync_started_at  TEXT,
-            sync_kind        TEXT,
-            last_error       TEXT,
-            PRIMARY KEY (hotel_code, property_id)
-        );
         CREATE TABLE IF NOT EXISTS travelline_inventory (
             hotel_code   TEXT NOT NULL,
             property_id  TEXT NOT NULL,
@@ -167,6 +132,11 @@ class HistoryDB:
             PRIMARY KEY (hotel_code, property_id)
         );
         """)
+        # These obsolete caches could contain data outside the selected-period
+        # snapshot model. New code neither reads nor writes them.
+        self.con.execute('DROP TABLE IF EXISTS travelline_archive')
+        self.con.execute('DROP TABLE IF EXISTS travelline_archive_state')
+        self.con.execute('DROP TABLE IF EXISTS travelline_cache')
         self.con.commit()
 
     # контекстный менеджер: with HistoryDB() as db: ...
@@ -236,44 +206,6 @@ class HistoryDB:
         return (row[0], row[1]) if row else (None, None)
 
     # ------------------------------------------------------------------
-    # TravelLine cache (только готовые к импорту строки, не сырой API JSON)
-    # ------------------------------------------------------------------
-    def get_travelline_cache(self, cache_key):
-        row = self.con.execute(
-            "SELECT * FROM travelline_cache WHERE cache_key=?", (cache_key,)
-        ).fetchone()
-        return dict(row) if row else None
-
-    def put_travelline_cache(self, cache_key, hotel_code, property_id,
-                             period_start, period_end, modified_since,
-                             row_count, payload_json):
-        self.con.execute(
-            """INSERT INTO travelline_cache
-               (cache_key, hotel_code, property_id, period_start, period_end,
-                modified_since, fetched_at, row_count, payload_json)
-               VALUES (?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(cache_key) DO UPDATE SET
-                 hotel_code=excluded.hotel_code,
-                 property_id=excluded.property_id,
-                 period_start=excluded.period_start,
-                 period_end=excluded.period_end,
-                 modified_since=excluded.modified_since,
-                 fetched_at=excluded.fetched_at,
-                 row_count=excluded.row_count,
-                 payload_json=excluded.payload_json""",
-            (cache_key, hotel_code, str(property_id), period_start, period_end,
-             modified_since, datetime.now().isoformat(timespec='seconds'),
-             int(row_count), payload_json))
-
-    def delete_travelline_cache(self, cache_key):
-        self.con.execute(
-            "DELETE FROM travelline_cache WHERE cache_key=?", (cache_key,))
-
-    def delete_travelline_caches_for_property(self, hotel_code, property_id):
-        self.con.execute(
-            "DELETE FROM travelline_cache WHERE hotel_code=? AND property_id=?",
-            (hotel_code, str(property_id)))
-
     @staticmethod
     def _tl_archive_now():
         return (datetime.now(timezone.utc).replace(microsecond=0)
@@ -319,60 +251,6 @@ class HistoryDB:
                     departures.append(departure)
         return (min(arrivals) if arrivals else None,
                 max(departures) if departures else None)
-
-    def upsert_travelline_archive_bookings(self, hotel_code, property_id,
-                                           bookings):
-        """Сохраняет детали брони целиком в сжатом локальном архиве."""
-        now = self._tl_archive_now()
-        records = []
-        skipped = 0
-        for booking in bookings or []:
-            if not isinstance(booking, dict):
-                skipped += 1
-                continue
-            number = (booking.get('number') or booking.get('bookingNumber')
-                      or booking.get('id') or booking.get('bookingId'))
-            if number is None or str(number).strip() == '':
-                skipped += 1
-                continue
-            arrival, departure = self._tl_booking_period(booking)
-            modified = (booking.get('lastModification')
-                        or booking.get('lastModified') or '')
-            payload = json.dumps(
-                booking, ensure_ascii=False, separators=(',', ':'),
-                default=lambda value: value.isoformat()
-                if hasattr(value, 'isoformat') else str(value))
-            records.append((
-                str(hotel_code), str(property_id), str(number), arrival,
-                departure, str(modified) if modified else '', now,
-                sqlite3.Binary(zlib.compress(payload.encode('utf-8'), level=6))))
-        self.con.executemany(
-            """INSERT INTO travelline_archive
-               (hotel_code, property_id, booking_number, arrival_date,
-                departure_date, modified_at, fetched_at, payload_blob)
-               VALUES (?,?,?,?,?,?,?,?)
-               ON CONFLICT(hotel_code, property_id, booking_number) DO UPDATE SET
-                 arrival_date=excluded.arrival_date,
-                 departure_date=excluded.departure_date,
-                 modified_at=excluded.modified_at,
-                 fetched_at=excluded.fetched_at,
-                 payload_blob=excluded.payload_blob""",
-            records)
-        return {'saved': len(records), 'skipped': skipped}
-
-    def get_travelline_archive_bookings(self, hotel_code, property_id,
-                                        period_start, period_end_exclusive):
-        """Возвращает архивные брони с ночами, пересекающими [start, end)."""
-        rows = self.con.execute(
-            """SELECT payload_blob FROM travelline_archive
-               WHERE hotel_code=? AND property_id=?
-                 AND arrival_date IS NOT NULL AND departure_date IS NOT NULL
-                 AND departure_date>? AND arrival_date<?
-               ORDER BY arrival_date, booking_number""",
-            (str(hotel_code), str(property_id), str(period_start),
-             str(period_end_exclusive))).fetchall()
-        return [json.loads(zlib.decompress(row['payload_blob']).decode('utf-8'))
-                for row in rows]
 
     def _find_travelline_archive_snapshot(self, hotel_code, property_id,
                                           period_start, period_end_exclusive):
@@ -520,7 +398,7 @@ class HistoryDB:
 
     def get_travelline_archive_snapshot_bookings(
             self, hotel_code, property_id, period_start, period_end_exclusive):
-        """Return a covering cached period or None when it is not complete."""
+        """Return rows from a complete covering selected-period snapshot."""
         hotel_code, property_id = str(hotel_code), str(property_id)
         period_start, period_end_exclusive = (
             str(period_start), str(period_end_exclusive))
@@ -545,18 +423,10 @@ class HistoryDB:
                                      period_start=None,
                                      period_end_exclusive=None):
         hotel_code, property_id = str(hotel_code), str(property_id)
-        state = self.con.execute(
-            """SELECT * FROM travelline_archive_state
-               WHERE hotel_code=? AND property_id=?""",
-            (hotel_code, property_id)).fetchone()
         staging_cutoff = self._tl_archive_staging_cutoff()
         self.con.execute(
             'DELETE FROM travelline_period_staging WHERE fetched_at<?',
             (staging_cutoff,))
-        legacy_totals = self.con.execute(
-            """SELECT COALESCE(SUM(length(payload_blob)), 0)
-               FROM travelline_archive WHERE hotel_code=? AND property_id=?""",
-            (hotel_code, property_id)).fetchone()
         snapshot_totals = self.con.execute(
             """SELECT COALESCE(SUM(length(payload_blob)), 0)
                FROM travelline_snapshot_bookings
@@ -569,22 +439,14 @@ class HistoryDB:
             (hotel_code, property_id)).fetchone()
         booking_total = self.con.execute(
             """SELECT COUNT(*) FROM (
-                   SELECT booking_number FROM travelline_archive
-                    WHERE hotel_code=? AND property_id=?
-                   UNION
                    SELECT booking_number FROM travelline_snapshot_bookings
                     WHERE hotel_code=? AND property_id=?
                    UNION
                    SELECT booking_number FROM travelline_period_staging
                     WHERE hotel_code=? AND property_id=?)""",
-            (hotel_code, property_id, hotel_code, property_id,
-             hotel_code, property_id)).fetchone()[0]
+            (hotel_code, property_id, hotel_code, property_id)).fetchone()[0]
         snapshot_count = self.con.execute(
             """SELECT COUNT(*) FROM travelline_archive_snapshots
-               WHERE hotel_code=? AND property_id=?""",
-            (hotel_code, property_id)).fetchone()[0]
-        latest_snapshot = self.con.execute(
-            """SELECT MAX(fetched_at) FROM travelline_archive_snapshots
                WHERE hotel_code=? AND property_id=?""",
             (hotel_code, property_id)).fetchone()[0]
         inventory = self.con.execute(
@@ -597,8 +459,7 @@ class HistoryDB:
             database_bytes = 0
         result = {
             'booking_count': int(booking_total),
-            'archive_bytes': (int(legacy_totals[0] or 0)
-                              + int(snapshot_totals[0] or 0)
+            'archive_bytes': (int(snapshot_totals[0] or 0)
                               + int(staging_totals[0] or 0)),
             'archive_period_count': int(snapshot_count),
             'period_staged_count': 0,
@@ -610,22 +471,7 @@ class HistoryDB:
             'period_fetched_at': None,
             'period_snapshot_start': None,
             'period_snapshot_end_exclusive': None,
-            'full_sync_complete': False,
-            'last_sync_at': latest_snapshot,
-            'last_full_sync_at': None,
-            'sync_started_at': None,
-            'sync_kind': None,
-            'last_error': None,
         }
-        if state and period_start is None and period_end_exclusive is None:
-            result.update({
-                'full_sync_complete': bool(state['full_sync_complete']),
-                'last_sync_at': latest_snapshot or state['last_sync_at'],
-                'last_full_sync_at': state['last_full_sync_at'],
-                'sync_started_at': state['sync_started_at'],
-                'sync_kind': state['sync_kind'],
-                'last_error': state['last_error'],
-            })
         if period_start is not None or period_end_exclusive is not None:
             if period_start is None or period_end_exclusive is None:
                 raise ValueError('Для статистики периода нужны обе даты.')
@@ -657,54 +503,6 @@ class HistoryDB:
                         snapshot['period_end_exclusive'],
                 })
         return result
-
-    def get_travelline_archive_sync_state(self, hotel_code, property_id):
-        row = self.con.execute(
-            """SELECT * FROM travelline_archive_state
-               WHERE hotel_code=? AND property_id=?""",
-            (str(hotel_code), str(property_id))).fetchone()
-        return dict(row) if row else None
-
-    def begin_travelline_archive_sync(self, hotel_code, property_id, full=False):
-        now = self._tl_archive_now()
-        self.con.execute(
-            """INSERT INTO travelline_archive_state
-               (hotel_code, property_id, full_sync_complete, sync_started_at,
-                sync_kind, last_error)
-               VALUES (?,?,0,?,?,NULL)
-               ON CONFLICT(hotel_code, property_id) DO UPDATE SET
-                 sync_started_at=excluded.sync_started_at,
-                 sync_kind=excluded.sync_kind, last_error=NULL""",
-            (str(hotel_code), str(property_id), now,
-             'full' if full else 'incremental'))
-
-    def finish_travelline_archive_sync(self, hotel_code, property_id, full=False):
-        now = self._tl_archive_now()
-        self.con.execute(
-            """INSERT INTO travelline_archive_state
-               (hotel_code, property_id, full_sync_complete, last_sync_at,
-                last_full_sync_at, sync_started_at, sync_kind, last_error)
-               VALUES (?,?,?, ?, ?, NULL, NULL, NULL)
-               ON CONFLICT(hotel_code, property_id) DO UPDATE SET
-                 full_sync_complete=MAX(
-                     travelline_archive_state.full_sync_complete,
-                     excluded.full_sync_complete),
-                 last_sync_at=excluded.last_sync_at,
-                 last_full_sync_at=COALESCE(
-                     excluded.last_full_sync_at,
-                     travelline_archive_state.last_full_sync_at),
-                 sync_started_at=NULL, sync_kind=NULL, last_error=NULL""",
-            (str(hotel_code), str(property_id), 1 if full else 0, now,
-             now if full else None))
-
-    def fail_travelline_archive_sync(self, hotel_code, property_id, error):
-        self.con.execute(
-            """INSERT INTO travelline_archive_state
-               (hotel_code, property_id, full_sync_complete, last_error)
-               VALUES (?,?,0,?)
-               ON CONFLICT(hotel_code, property_id) DO UPDATE SET
-                 sync_started_at=NULL, sync_kind=NULL, last_error=excluded.last_error""",
-            (str(hotel_code), str(property_id), str(error or 'Ошибка синхронизации')[:2000]))
 
     def put_travelline_inventory(self, hotel_code, property_id, inventory):
         payload = json.dumps(inventory or {}, ensure_ascii=False,

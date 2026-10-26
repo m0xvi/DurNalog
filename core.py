@@ -18,7 +18,8 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.datetime import from_excel
 
 from agents import default_agents, match_agent, norm_key
-from schemas import DNA_DATA_SCHEMA, TCH_DATA_SCHEMA, TCH_ROOMS_SCHEMA
+from schemas import (DNA_DATA_SCHEMA, DNA_ROOMS_SCHEMA, TCH_DATA_SCHEMA,
+                     TCH_ROOMS_SCHEMA)
 from tax import TaxParams, parse_price
 
 log = logging.getLogger('turnalog')
@@ -408,12 +409,14 @@ def read_table(path, nrows=None):
                 last_err = e
         raise ValueError(f"Не удалось определить кодировку CSV: {last_err}")
     try:
-        return pd.read_excel(path, nrows=nrows)
+        # Object dtype preserves text room labels such as "001" instead of
+        # inferring them as the number 1; numeric Excel cells remain numeric.
+        return pd.read_excel(path, nrows=nrows, dtype=object)
     except WorkbookReadError:
         raise
     except Exception:
         fixed, _notes = repair_workbook(path)
-        return pd.read_excel(fixed, nrows=nrows)
+        return pd.read_excel(fixed, nrows=nrows, dtype=object)
 
 
 def read_headers(path):
@@ -518,18 +521,39 @@ def pack_originals(paths):
 
 
 
-def process_tchaikovsky( data_path, rooms_path, output_path,
+def _dataframe_from_rows_or_file(data_path, data_rows, label):
+    """Use normalized API rows directly; file reads remain for file workflows."""
+    if data_rows is not None:
+        if isinstance(data_rows, pd.DataFrame):
+            return data_rows.copy()
+        return pd.DataFrame(list(data_rows or []))
+    if not data_path:
+        raise ValueError(f'Для «{label}» нет данных. Сначала загрузите их из API.')
+    return read_table(data_path)
+
+
+def process_tchaikovsky(data_path, rooms_path, output_path,
                         map_data=None, map_rooms=None,
                         extra_data=None, dup_checker=None, tax=None,
-                        agents=None, source_map=None):
-    """Возвращает (errors_summary, bookings)."""
+                        agents=None, source_map=None, data_rows=None):
+    """Возвращает (errors_summary, bookings).
+
+    При ``data_rows`` вход бронирований — уже подготовленные строки API;
+    файловый разбор применяется только к отдельному файлу расселения.
+    """
     tax_cfg = dict(tax or {})
     # Для Чайковского сохраняем включение всех допуслуг по умолчанию.
     tax_cfg.setdefault('include_extras_in_tax', True)
     tp = TaxParams(tax_cfg)
-    log.info("Чайковский: %s / %s", data_path, rooms_path)
-    df_data = read_table(data_path)
-    df_rooms = read_table(rooms_path)
+    log.info("Чайковский: %s / %s", data_path or 'TravelLine API', rooms_path)
+    df_data = _dataframe_from_rows_or_file(data_path, data_rows, 'TravelLine API')
+    if rooms_path:
+        df_rooms = read_table(rooms_path)
+    elif data_rows is not None:
+        df_rooms = pd.DataFrame(columns=['ФИО', '№ комнаты', 'Корпус',
+                                         '№ брони', 'Заезд', 'Выезд'])
+    else:
+        df_rooms = read_table(rooms_path)
 
     headers_d = [str(c) for c in df_data.columns]
     headers_r = [str(c) for c in df_rooms.columns]
@@ -542,7 +566,9 @@ def process_tchaikovsky( data_path, rooms_path, output_path,
                          and map_rooms['fio'] in df_rooms.columns)
     has_room_booking = bool(map_rooms.get('bron')
                             and map_rooms['bron'] in df_rooms.columns)
-    if (not map_rooms.get('room') or map_rooms['room'] not in df_rooms.columns
+    if rooms_path and (
+            not map_rooms.get('room')
+            or map_rooms['room'] not in df_rooms.columns
             or not (has_room_name or has_room_booking)):
         raise ValueError(
             'В файле «Номера» сопоставьте № комнаты и хотя бы один ключ: ФИО '
@@ -823,15 +849,14 @@ def process_tchaikovsky( data_path, rooms_path, output_path,
                 value = ''
             extra_vals.append(value)
 
-        if has_direct_room_mapping:
+        if has_direct_room_mapping and data_rows is None:
             room = clean_room(get(row, 'room'))
             corpus = (get(row, 'corpus') if has_direct_corpus_mapping else None)
             corpus = None if blank(corpus) else corpus
             # A present-but-empty direct column is not a usable corpus mapping.
             row_has_corpus_mapping = corpus is not None
-            # TravelLine exports include direct room/corpus columns even when
-            # the API could not assign a room. In that case, retain the
-            # traditional guest-to-room lookup from the separate rooms file.
+            # For legacy file inputs, keep the old behavior of filling missing
+            # direct room data from the separate room workbook.
             if room is None or corpus is None:
                 manual_room, manual_corpus = find_room_info(
                     guest, get(row, 'bron'), checkin, checkout)
@@ -841,6 +866,9 @@ def process_tchaikovsky( data_path, rooms_path, output_path,
                     corpus = manual_corpus
                     row_has_corpus_mapping = True
         else:
+            # API-backed reports never use room IDs or inventory labels as
+            # physical numbers. Physical room/corpus values come only from the
+            # user-selected room-assignment workbook.
             room, corpus = find_room_info(
                 guest, get(row, 'bron'), checkin, checkout)
             row_has_corpus_mapping = has_corpus_mapping
@@ -1083,15 +1111,188 @@ def process_tchaikovsky( data_path, rooms_path, output_path,
     return errors_summary, bookings
 
 
+def _manual_room_resolver(df_rooms, map_rooms):
+    """Build a conservative room-number resolver for a manual room workbook.
+
+    Booking number and both stay dates are authoritative when available.
+    Guest-name matching is only used to disambiguate rooms within that scope;
+    ambiguous physical rooms are deliberately left blank.
+    """
+    if df_rooms is None or df_rooms.empty:
+        return lambda *_args: (None, None)
+
+    headers = [str(column) for column in df_rooms.columns]
+    map_rooms = map_rooms or guess_mapping(headers, TCH_ROOMS_SCHEMA)
+    room_col = map_rooms.get('room')
+    fio_col = map_rooms.get('fio')
+    bron_col = map_rooms.get('bron')
+    checkin_col = map_rooms.get('checkin')
+    checkout_col = map_rooms.get('checkout')
+    corpus_col = map_rooms.get('corpus')
+    has_booking = bool(bron_col and bron_col in df_rooms.columns)
+    has_guest = bool(fio_col and fio_col in df_rooms.columns)
+    if (not room_col or room_col not in df_rooms.columns
+            or not (has_booking or has_guest)):
+        raise ValueError(
+            'В файле «Номера» сопоставьте № комнаты и хотя бы один ключ: '
+            '№ брони или ФИО')
+
+    def blank(value):
+        if value is None:
+            return True
+        try:
+            if pd.isna(value):
+                return True
+        except (TypeError, ValueError):
+            pass
+        return not str(value).strip()
+
+    def booking_key(value):
+        if blank(value):
+            return ''
+        text = str(value).strip().casefold()
+        if re.fullmatch(r'\d+\.0+', text):
+            text = text.split('.', 1)[0]
+        return re.sub(r'\s+', '', text)
+
+    def day_key(value):
+        if blank(value):
+            return None
+        try:
+            parsed = pd.to_datetime(
+                excel_serial_to_dt(value), dayfirst=True, errors='coerce')
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return None if pd.isna(parsed) else parsed.date()
+
+    def room_value(value):
+        if blank(value):
+            return None
+        text = str(value).strip()
+        if text.startswith(ROOM_LABEL_TEXT_PREFIX):
+            return text[len(ROOM_LABEL_TEXT_PREFIX):]
+        try:
+            number = float(text)
+            if number.is_integer():
+                return text if re.fullmatch(r'0\d+', text) else int(number)
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return value
+
+    def guest_parts(value):
+        if blank(value):
+            return []
+        return [part.strip() for part in
+                re.split(r'[,;\n]+', clean_guest_names(value)) if part.strip()]
+
+    def guest_tokens(value):
+        return frozenset(re.findall(
+            r'[^\W_]+', str(value or '').casefold().replace('ё', 'е'),
+            flags=re.UNICODE))
+
+    def names_match(api_names, file_names):
+        for api_name in api_names:
+            api_norm = norm_name(api_name)
+            api_tokens = guest_tokens(api_name)
+            for file_name in file_names:
+                if api_norm and api_norm == norm_name(file_name):
+                    return True
+                shared = api_tokens & guest_tokens(file_name)
+                if (len(shared) >= 2 and all(len(token) >= 2 for token in shared)
+                        and (api_tokens.issubset(guest_tokens(file_name))
+                             or guest_tokens(file_name).issubset(api_tokens))):
+                    return True
+        return False
+
+    candidates = []
+    for _, row in df_rooms.iterrows():
+        room = room_value(row[room_col])
+        if room is None:
+            continue
+        corpus = (row[corpus_col]
+                  if corpus_col and corpus_col in df_rooms.columns else None)
+        candidates.append({
+            'room': room, 'corpus': None if blank(corpus) else corpus,
+            'bron': booking_key(row[bron_col]) if has_booking else '',
+            'arrival': day_key(row[checkin_col])
+            if checkin_col and checkin_col in df_rooms.columns else None,
+            'departure': day_key(row[checkout_col])
+            if checkout_col and checkout_col in df_rooms.columns else None,
+            'guests': guest_parts(row[fio_col]) if has_guest else [],
+        })
+    file_has_booking_ids = any(candidate['bron'] for candidate in candidates)
+
+    def resolve(guest_value, bron_value, checkin_value, checkout_value):
+        bron = booking_key(bron_value)
+        arrival, departure = day_key(checkin_value), day_key(checkout_value)
+        api_guests = guest_parts(guest_value)
+        if bron:
+            scoped = [candidate for candidate in candidates
+                      if candidate['bron'] == bron]
+            if not scoped:
+                if file_has_booking_ids:
+                    return None, None
+                scoped = [candidate for candidate in candidates
+                          if not candidate['bron']]
+            elif arrival is not None and departure is not None:
+                exact_dates = [candidate for candidate in scoped
+                               if candidate['arrival'] == arrival
+                               and candidate['departure'] == departure]
+                undated = [candidate for candidate in scoped
+                           if candidate['arrival'] is None
+                           and candidate['departure'] is None]
+                if exact_dates:
+                    scoped = exact_dates + undated
+                elif any(candidate['arrival'] is not None
+                         or candidate['departure'] is not None
+                         for candidate in scoped):
+                    return None, None
+        else:
+            if file_has_booking_ids:
+                return None, None
+            scoped = candidates
+            if arrival is not None and departure is not None:
+                exact_dates = [candidate for candidate in scoped
+                               if candidate['arrival'] == arrival
+                               and candidate['departure'] == departure]
+                if exact_dates:
+                    scoped = exact_dates
+                elif any(candidate['arrival'] is not None
+                         or candidate['departure'] is not None
+                         for candidate in scoped):
+                    return None, None
+
+        if not scoped:
+            return None, None
+        named = [candidate for candidate in scoped
+                 if api_guests and candidate['guests']
+                 and names_match(api_guests, candidate['guests'])]
+        if named:
+            scoped = named
+        unique = {(candidate['room'], str(candidate['corpus'] or '').strip())
+                  for candidate in scoped}
+        if len(unique) != 1:
+            return None, None
+        return scoped[0]['room'], scoped[0]['corpus']
+
+    return resolve
+
+
 def process_dona(data_path, output_path, map_data=None,
                  extra_data=None, dup_checker=None, tax=None,
-                 agents=None, source_map=None):
-    """Возвращает (summary, bookings)."""
+                 agents=None, source_map=None, data_rows=None,
+                 rooms_path=None, map_rooms=None):
+    """Возвращает (summary, bookings); API rows обходят файловый импорт."""
     tax_cfg = dict(tax or {})
     tax_cfg.setdefault('include_extras_in_tax', True)
     tp = TaxParams(tax_cfg)
-    log.info("Дона: %s", data_path)
-    df_data = read_table(data_path)
+    log.info("Дона: %s", data_path or 'TravelLine API')
+    df_data = _dataframe_from_rows_or_file(data_path, data_rows, 'TravelLine API')
+    if rooms_path:
+        df_rooms = read_table(rooms_path)
+    else:
+        df_rooms = pd.DataFrame()
+    room_resolver = _manual_room_resolver(df_rooms, map_rooms)
     headers = [str(c) for c in df_data.columns]
     map_data = map_data or guess_mapping(headers, DNA_DATA_SCHEMA)
     miss = [f['label'] for f in DNA_DATA_SCHEMA if f['required'] and not map_data.get(f['key'])]
@@ -1149,6 +1350,7 @@ def process_dona(data_path, output_path, map_data=None,
 
         bron_v = get(row, 'bron')
         bron = '' if bron_v is None or pd.isna(bron_v) else str(bron_v).strip()
+        room, corpus = room_resolver(guest, bron, checkin, checkout)
 
         source_v = get(row, 'source')
         source = '' if source_v is None or pd.isna(source_v) else str(source_v).strip()
@@ -1191,6 +1393,7 @@ def process_dona(data_path, output_path, map_data=None,
                                and source not in (source_map or {})),
             'checkin': checkin, 'nights': nights, 'checkout': checkout,
             'source': source, 'category': category,
+            'room': room, 'corpus': corpus,
             'extras_amount': extras_amount,
             'extension_amount': extension_amount,
             'service_names': service_names,
@@ -1215,6 +1418,8 @@ def process_dona(data_path, output_path, map_data=None,
         "Нераспознанный источник — комиссия 0% (ЖЕЛТЫЙ)": 0,
         "Переход кварталов (ФИОЛЕТОВЫЙ)": 0,
     }
+    if rooms_path:
+        summary["Отсутствует № комнаты (КРАСНЫЙ)"] = 0
 
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -1224,7 +1429,8 @@ def process_dona(data_path, output_path, map_data=None,
         'Агент', 'Стоимость с комиссией', 'Допуслуги',
         'Стоимость для налога', 'Сумма продления номера',
         'Наименование допуслуг', 'Заезд', 'Ночей', 'Сут.ставка', 'Метод',
-        'Налог', 'Выезд', 'Источник', 'Категория номера', 'Примечание',
+        'Налог', 'Выезд', 'Источник', 'Категория номера',
+        '№ комнаты', 'Корпус', 'Примечание',
     ] + report_extra_data
     n_cols = len(headers_out)
     font_bold = Font(bold=True)
@@ -1269,7 +1475,7 @@ def process_dona(data_path, output_path, map_data=None,
         c_tax_base = ws.cell(
             row=r, column=9,
             value=_tax_base_formula(
-                base, r, extra_term, tax_base_col, report_extra_data, 21))
+                base, r, extra_term, tax_base_col, report_extra_data, 23))
         c_tax_base.number_format = '#,##0.00'
         c_extension = ws.cell(row=r, column=10, value=rec['extension_amount'])
         c_extension.number_format = '#,##0.00'
@@ -1304,13 +1510,19 @@ def process_dona(data_path, output_path, map_data=None,
         cat = ws.cell(row=r, column=19, value=rec['category'])
         cat.alignment = Alignment(wrap_text=True, vertical='top')
 
-        c_note = ws.cell(row=r, column=20, value=rec['dup_note'] or '')
+        c_room = ws.cell(row=r, column=20, value=rec['room'])
+        if rooms_path and rec['room'] is None:
+            c_room.fill = FILL_ROOM
+            summary["Отсутствует № комнаты (КРАСНЫЙ)"] += 1
+        ws.cell(row=r, column=21, value=rec['corpus'])
+
+        c_note = ws.cell(row=r, column=22, value=rec['dup_note'] or '')
         if rec['dup_note']:
             c_note.fill = FILL_DUP
             summary["Переход кварталов (ФИОЛЕТОВЫЙ)"] += 1
 
         for k, v in enumerate(rec['extra_vals']):
-            ws.cell(row=r, column=21 + k, value=v)
+            ws.cell(row=r, column=23 + k, value=v)
 
     if records:
         last = len(records) + 1
@@ -1329,12 +1541,12 @@ def process_dona(data_path, output_path, map_data=None,
         'A': 24, 'B': 9, 'C': 35, 'D': 18, 'E': 11, 'F': 30,
         'G': 20, 'H': 16, 'I': 24, 'J': 24, 'K': 48, 'L': 12,
         'M': 10, 'N': 16, 'O': 12, 'P': 12, 'Q': 12, 'R': 35,
-        'S': 30, 'T': 45,
+        'S': 30, 'T': 14, 'U': 14, 'V': 45,
     }
     for col, width in widths.items():
         ws.column_dimensions[col].width = width
     for k, label in enumerate(report_extra_data):
-        col_letter = get_column_letter(21 + k)
+        col_letter = get_column_letter(23 + k)
         if _is_extra_amount_header(label):
             ws.column_dimensions[col_letter].width = 16
         elif (_is_service_name_header(label) or any(
