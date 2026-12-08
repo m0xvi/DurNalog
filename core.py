@@ -76,6 +76,17 @@ def _is_travelline_tax_base_header(label):
     }
 
 
+def _is_guest_count_header(label):
+    return norm_key(label) == 'количествогостей'
+
+
+def _guest_count_extra_column(report_extra_columns, first_extra_column):
+    for index, label in enumerate(report_extra_columns):
+        if _is_guest_count_header(label):
+            return first_extra_column + index
+    return None
+
+
 def _tax_base_formula(base_column, row, extra_term='', tax_base_column=None,
                       report_extra_columns=None, extra_start_column=22):
     """Prefer an explicit TravelLine tax base without grossing it up again.
@@ -1037,7 +1048,9 @@ def process_tchaikovsky(data_path, rooms_path, output_path,
                 col_idx = 22 + k
                 c_extra = ws.cell(row=r, column=col_idx, value=v)
                 label = report_extra_data[k]
-                if _is_extra_amount_header(label):
+                if _is_guest_count_header(label):
+                    c_extra.number_format = '0'
+                elif _is_extra_amount_header(label):
                     c_extra.number_format = '#,##0.00'
                 elif (_is_service_name_header(label) or any(
                         word in norm_key(label)
@@ -1048,7 +1061,12 @@ def process_tchaikovsky(data_path, rooms_path, output_path,
             last = len(recs) + 1
             tr = last + 1
             ws.cell(row=tr, column=3, value="ИТОГО:")
-            for col in (2, 4, 7, 8, 9, 12, 15):
+            total_columns = [2, 4, 7, 8, 9, 12, 15]
+            guest_count_column = _guest_count_extra_column(
+                report_extra_data, first_extra_column=22)
+            if guest_count_column is not None:
+                total_columns.append(guest_count_column)
+            for col in total_columns:
                 letter = get_column_letter(col)
                 ws.cell(row=tr, column=col,
                         value=f'=SUM({letter}2:{letter}{last})')
@@ -1067,7 +1085,9 @@ def process_tchaikovsky(data_path, rooms_path, output_path,
             ws.column_dimensions[col].width = width
         for k, label in enumerate(report_extra_data):
             col_letter = get_column_letter(22 + k)
-            if _is_extra_amount_header(label):
+            if _is_guest_count_header(label):
+                ws.column_dimensions[col_letter].width = 16
+            elif _is_extra_amount_header(label):
                 ws.column_dimensions[col_letter].width = 16
             elif (_is_service_name_header(label) or any(
                     word in norm_key(label)
@@ -1522,13 +1542,21 @@ def process_dona(data_path, output_path, map_data=None,
             summary["Переход кварталов (ФИОЛЕТОВЫЙ)"] += 1
 
         for k, v in enumerate(rec['extra_vals']):
-            ws.cell(row=r, column=23 + k, value=v)
+            col_idx = 23 + k
+            c_extra = ws.cell(row=r, column=col_idx, value=v)
+            if _is_guest_count_header(report_extra_data[k]):
+                c_extra.number_format = '0'
 
     if records:
         last = len(records) + 1
         tr = last + 1
         ws.cell(row=tr, column=3, value="ИТОГО:")
-        for col in (2, 4, 7, 8, 9, 10, 13, 16):
+        total_columns = [2, 4, 7, 8, 9, 10, 13, 16]
+        guest_count_column = _guest_count_extra_column(
+            report_extra_data, first_extra_column=23)
+        if guest_count_column is not None:
+            total_columns.append(guest_count_column)
+        for col in total_columns:
             letter = get_column_letter(col)
             ws.cell(row=tr, column=col,
                     value=f'=SUM({letter}2:{letter}{last})')
@@ -1547,7 +1575,9 @@ def process_dona(data_path, output_path, map_data=None,
         ws.column_dimensions[col].width = width
     for k, label in enumerate(report_extra_data):
         col_letter = get_column_letter(23 + k)
-        if _is_extra_amount_header(label):
+        if _is_guest_count_header(label):
+            ws.column_dimensions[col_letter].width = 16
+        elif _is_extra_amount_header(label):
             ws.column_dimensions[col_letter].width = 16
         elif (_is_service_name_header(label) or any(
                 word in norm_key(label)

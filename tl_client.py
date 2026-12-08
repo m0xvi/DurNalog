@@ -31,6 +31,7 @@ TL_DETAILS_MIN_INTERVAL_SECONDS = 0.36
 # Канонические колонки выгрузки (имена пересекаются с алиасами схем,
 # но маппинг задаётся явно — автоподбор не нужен).
 COL_GUEST = 'Гость'
+COL_TL_GUEST_COUNT = 'Количество гостей'
 COL_PRICE = 'Стоимость'
 COL_IN = 'Заезд'
 COL_OUT = 'Выезд'
@@ -68,6 +69,7 @@ TL_DATA_MAP = {'guest': COL_GUEST, 'price': COL_PRICE, 'checkin': COL_IN,
 # SQLite snapshot; the inspection workbook shows source details and diagnostics.
 TL_EXTRA = [
     COL_TARIFF,
+    COL_TL_GUEST_COUNT,
     COL_TL_DISCOUNT_CAMPAIGN,
     COL_TL_DISCOUNT_ADDED,
     COL_TL_DISCOUNT_RETAINED,
@@ -81,7 +83,8 @@ TL_EXTRA = [
 # not re-read to calculate the report; the app processes the normalized rows
 # directly and reads a file only for physical room/corpus assignments.
 TL_DATA_COLUMNS = [
-    COL_GUEST, COL_PRICE, COL_IN, COL_OUT, COL_SOURCE, COL_CAT, COL_BRON,
+    COL_GUEST, COL_TL_GUEST_COUNT, COL_PRICE, COL_IN, COL_OUT, COL_SOURCE,
+    COL_CAT, COL_BRON,
     COL_NIGHTS, COL_TARIFF, COL_SVC, COL_SVC_NAME, COL_SVC_EXTENSION,
     COL_TL_DISCOUNT_CAMPAIGN, COL_TL_DISCOUNT_ADDED,
     COL_TL_DISCOUNT_RETAINED, COL_TL_DISCOUNT_RULE, COL_TL_TAX_BASE,
@@ -941,6 +944,15 @@ def _parse_dt(s):
         return None
 
 
+def _guest_records(value):
+    """Normalize a roomStay guest collection to API guest objects."""
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [guest for guest in value if isinstance(guest, dict)]
+
+
 def _guest_name(g):
     return ' '.join(x for x in (g.get('firstName'), g.get('lastName'))
                     if x).strip()
@@ -1454,9 +1466,10 @@ def bookings_to_rows(details, qs, qe, accommodation_inventory=None,
                     'частичного периода: API не указал затронутую ночь')
             tax_base = round(period_price + period_discount['added'], 2)
 
-            guests = ', '.join(_guest_name(guest)
-                               for guest in rs.get('guests') or []
-                               if _guest_name(guest))
+            guest_records = _guest_records(rs.get('guests'))
+            guest_names = [_guest_name(guest) for guest in guest_records]
+            guests = ', '.join(name for name in guest_names if name)
+            guest_count = len(guest_records)
             room_type = rs.get('roomType') or {}
             rate_plans = rs.get('ratePlans') or []
             assignment, _, room_key, room_match_kind = (
@@ -1486,6 +1499,7 @@ def bookings_to_rows(details, qs, qe, accommodation_inventory=None,
 
             rows.append({
                 COL_GUEST: guests,
+                COL_TL_GUEST_COUNT: guest_count,
                 COL_PRICE: round(full_base, 2),
                 COL_TL_PERIOD_PRICE: round(period_price, 2),
                 COL_TL_PERIOD_STATUS: period_status,
@@ -1643,6 +1657,9 @@ def write_api_inspection_workbook(rows, report, path, details=None,
         ('Брони в полном ответе выбранного периода',
          len(details) if details is not None else 'не переданы'),
         ('Подготовлено строк для приложения', len(rows or [])),
+        ('Количество гостей в строках выбранного периода',
+         sum(int(row.get(COL_TL_GUEST_COUNT) or 0)
+             for row in rows or [])),
         ('Выбранный период ночей',
          f"{period_info.get('start', '—')} — "
          f"{period_info.get('end_inclusive', '—')} (выездная дата не ночь)"),

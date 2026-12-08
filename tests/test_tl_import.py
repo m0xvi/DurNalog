@@ -10,6 +10,7 @@ from core import (complete_mapping, guess_mapping, mapping_valid,
 from schemas import DNA_DATA_SCHEMA, TCH_DATA_SCHEMA, TCH_ROOMS_SCHEMA
 from tl_client import (TL_DATA_COLUMNS, TL_DATA_MAP, TL_DIAGNOSTIC_FIELDS,
                        TL_EXTRA, COL_TOTAL, COL_ROOM, COL_CORPUS,
+                       COL_TL_GUEST_COUNT,
                        COL_TL_DISCOUNT, COL_TL_DISCOUNT_PERCENT,
                        COL_TL_DISCOUNT_DATES, COL_TL_DAILY_SUM,
                        COL_TL_DAILY_CHECK, COL_TL_DISCOUNT_CAMPAIGN,
@@ -63,8 +64,22 @@ def test_plain_booking_no_services():
     r = rows[0]
     assert r['Стоимость'] == 10000.0 and r['Допуслуги'] == 0.0
     assert r['Гость'] == 'Иван Петров' and r['Ночей'] == 2
+    assert r[COL_TL_GUEST_COUNT] == 1
     assert r['Источник'] == 'TravelLine YAX'
     assert r['№ брони'] == '20260701-8186-1'
+
+
+def test_guest_count_uses_each_roomstay_guest_entry_without_deduplication():
+    first = _stay(guests=(('Иван', 'Петров'), ('Мария', 'Сидорова')))
+    second = _stay(guests=(('Иван', 'Петров'),))
+    second['guests'].append({})  # API guest record still counts without a name.
+    rows, _ = bookings_to_rows(
+        [_book(number='group-guests', stays=[first, second], total=20000)],
+        QS, QE)
+
+    assert [row[COL_TL_GUEST_COUNT] for row in rows] == [2, 2]
+    assert sum(row[COL_TL_GUEST_COUNT] for row in rows) == 4
+    assert rows[1]['Гость'] == 'Иван Петров'
 
 
 def test_full_stay_discount_keeps_rule_without_inferred_night_dates(tmp_path):
@@ -122,6 +137,8 @@ def test_full_stay_discount_keeps_rule_without_inferred_night_dates(tmp_path):
     assert COL_TOTAL not in data_headers
     assert COL_ROOM not in data_headers and COL_CORPUS not in data_headers
     assert all(field not in data_headers for field in TL_DIAGNOSTIC_FIELDS)
+    guest_count_col = data_headers.index(COL_TL_GUEST_COUNT) + 1
+    assert data.cell(2, guest_count_col).value == 1
     for column, expected in {
         COL_TL_DISCOUNT_CAMPAIGN: 'Скидка первая ночь',
         COL_TL_DISCOUNT_ADDED: 551.80,
@@ -136,6 +153,8 @@ def test_full_stay_discount_keeps_rule_without_inferred_night_dates(tmp_path):
     assert summary_values['Источник полного ответа API'] == (
         'Свежий ответ TravelLine API')
     assert summary_values['Брони в полном ответе выбранного периода'] == 1
+    assert summary_values[
+        'Количество гостей в строках выбранного периода'] == 1
     discount_row = next(row for row in range(1, summary.max_row + 1)
                         if summary.cell(row, 1).value == (
                             'Сумма скидок с известной привязкой к периоду, ₽'))
@@ -185,6 +204,11 @@ def test_imported_discount_reaches_tax_base_without_agent_commission(tmp_path):
     assert report['I2'].value == (
         f'=ROUND(IF(ISNUMBER({tax_base_col}2),{tax_base_col}2,G2),2)')
     assert report[f'{tax_base_col}2'].value == 89000.0
+    guest_count_col = headers.index(COL_TL_GUEST_COUNT) + 1
+    guest_count_letter = get_column_letter(guest_count_col)
+    assert report.cell(2, guest_count_col).value == 1
+    assert report.cell(3, guest_count_col).value == (
+        f'=SUM({guest_count_letter}2:{guest_count_letter}2)')
 
 
 def test_campaign_exception_keeps_discount_in_tax_base():
@@ -829,6 +853,11 @@ def test_dona_api_rows_use_manual_room_file_and_curated_discount_fields(tmp_path
     assert report['I2'].value == (
         f'=ROUND(IF(ISNUMBER({tax_base_col}2),{tax_base_col}2,G2),2)')
     assert report[f'{tax_base_col}2'].value == 89000.0
+    guest_count_col = headers.index(COL_TL_GUEST_COUNT) + 1
+    guest_count_letter = get_column_letter(guest_count_col)
+    assert report.cell(2, guest_count_col).value == 1
+    assert report.cell(3, guest_count_col).value == (
+        f'=SUM({guest_count_letter}2:{guest_count_letter}2)')
     assert COL_TOTAL not in headers and COL_TL_DISCOUNT not in headers
     assert COL_TL_DISCOUNT_CAMPAIGN in headers
     assert COL_TL_DISCOUNT_ADDED in headers
